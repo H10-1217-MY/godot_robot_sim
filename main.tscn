@@ -1,0 +1,187 @@
+[gd_scene format=3 uid="uid://b4hllfy2gv85m"]
+
+[ext_resource type="Script" uid="uid://pnh7h16ue6un" path="res://robot.gd" id="1_ig7tw"]
+[ext_resource type="Script" uid="uid://64f3on8ilj6i" path="res://heatmap.gd" id="2_0xm2m"]
+[ext_resource type="Script" uid="uid://di7he448fqh1y" path="res://frontier_planner.gd" id="2_h2yge"]
+[ext_resource type="Script" uid="uid://tmb20pvsjc3f" path="res://frontier_path_view.gd" id="4_1bvp3"]
+
+[sub_resource type="BoxMesh" id="BoxMesh_cehev"]
+size = Vector3(20, 0.2, 20)
+
+[sub_resource type="BoxShape3D" id="BoxShape3D_cehev"]
+size = Vector3(20, 0.2, 20)
+
+[sub_resource type="StandardMaterial3D" id="StandardMaterial3D_53nac"]
+albedo_color = Color(0, 0.5372549, 0.3647059, 1)
+
+[sub_resource type="BoxMesh" id="BoxMesh_l1hvy"]
+
+[sub_resource type="BoxShape3D" id="BoxShape3D_ig7tw"]
+size = Vector3(1.2, 0.6, 1.6)
+
+[sub_resource type="StandardMaterial3D" id="StandardMaterial3D_1f6tr"]
+albedo_color = Color(0.9764706, 0.28627452, 0.28627452, 1)
+
+[sub_resource type="CylinderMesh" id="CylinderMesh_cehev"]
+material = SubResource("StandardMaterial3D_1f6tr")
+top_radius = 0.3
+bottom_radius = 0.3
+height = 0.15
+radial_segments = 32
+
+[sub_resource type="StandardMaterial3D" id="StandardMaterial3D_kwwbh"]
+albedo_color = Color(1, 1, 0, 1)
+
+[sub_resource type="BoxMesh" id="BoxMesh_yials"]
+material = SubResource("StandardMaterial3D_kwwbh")
+size = Vector3(0.04, 0.04, 0.12)
+
+[sub_resource type="StandardMaterial3D" id="StandardMaterial3D_drjev"]
+albedo_color = Color(0.9764706, 0.28627452, 0.28627452, 1)
+
+[sub_resource type="BoxShape3D" id="BoxShape3D_yials"]
+size = Vector3(1.4, 0.45, 0.2)
+
+[sub_resource type="Environment" id="Environment_cehev"]
+ambient_light_source = 2
+ambient_light_color = Color(0.78702724, 0.97552055, 0.9510825, 1)
+ambient_light_energy = 0.8
+
+[sub_resource type="StandardMaterial3D" id="StandardMaterial3D_ig7tw"]
+albedo_color = Color(1, 0.54901963, 0.19607843, 1)
+
+[sub_resource type="BoxMesh" id="BoxMesh_1f6tr"]
+material = SubResource("StandardMaterial3D_ig7tw")
+
+[sub_resource type="BoxShape3D" id="BoxShape3D_l1hvy"]
+
+[sub_resource type="BoxShape3D" id="BoxShape3D_0xm2m"]
+
+[sub_resource type="BoxShape3D" id="BoxShape3D_1f6tr"]
+
+[node name="Main" type="Node3D" unique_id=1515778371]
+
+[node name="Floor" type="StaticBody3D" parent="." unique_id=1092511619]
+
+[node name="MeshInstance3D" type="MeshInstance3D" parent="Floor" unique_id=660014319]
+transform = Transform3D(1, 0, 0, 0, 1, 0, 0, 0, 1, -0.020704865, -0.13541973, 0.011758089)
+mesh = SubResource("BoxMesh_cehev")
+
+[node name="CollisionShape3D" type="CollisionShape3D" parent="Floor" unique_id=1503101697]
+shape = SubResource("BoxShape3D_cehev")
+
+[node name="Robot" type="CharacterBody3D" parent="." unique_id=831896089]
+transform = Transform3D(1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0.4, 0)
+script = ExtResource("1_ig7tw")
+sensor_comparison_logs = false
+enable_frontier_navigation = false
+
+[node name="MeshInstance3D" type="MeshInstance3D" parent="Robot" unique_id=147933309]
+transform = Transform3D(1.2, 0, 0, 0, 0.6, 0, 0, 0, 1.6, 0, 0, 0)
+material_override = SubResource("StandardMaterial3D_53nac")
+mesh = SubResource("BoxMesh_l1hvy")
+
+[node name="CollisionShape3D" type="CollisionShape3D" parent="Robot" unique_id=1671508168]
+shape = SubResource("BoxShape3D_ig7tw")
+debug_color = Color(2.695322e-06, 0.5982413, 0.71194094, 0.41960785)
+
+[node name="Camera3D" type="Camera3D" parent="Robot" unique_id=692204127]
+transform = Transform3D(0.9963106, 4.819647e-09, -0.085821114, 0.047485005, 0.83298063, 0.55126077, 0.07148733, -0.55330217, 0.8299074, -2.488493, 1.106581, 2.2351396)
+
+[node name="LeftWheel" type="MeshInstance3D" parent="Robot" unique_id=2088291239]
+transform = Transform3D(-4.371139e-08, -1, 0, 1, -4.371139e-08, 0, 0, 0, 1, -0.65, -0.1, 0)
+mesh = SubResource("CylinderMesh_cehev")
+
+[node name="WheelMarker" type="MeshInstance3D" parent="Robot/LeftWheel" unique_id=416524801]
+transform = Transform3D(1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0.08802307, -0.09)
+mesh = SubResource("BoxMesh_yials")
+
+[node name="RightWheel" type="MeshInstance3D" parent="Robot" unique_id=1305770220]
+transform = Transform3D(-4.371139e-08, -1, 0, 1, -4.371139e-08, 0, 0, 0, 1, 0.65, -0.1, 0)
+material_override = SubResource("StandardMaterial3D_drjev")
+mesh = SubResource("CylinderMesh_cehev")
+
+[node name="WheelMarker" type="MeshInstance3D" parent="Robot/RightWheel" unique_id=1334515797]
+transform = Transform3D(1, 0, 0, 0, 1, 0, 0, 0, 1, 0, -0.086165786, 0.1311293)
+mesh = SubResource("BoxMesh_yials")
+
+[node name="FrontSensor" type="RayCast3D" parent="Robot" unique_id=1981882543]
+transform = Transform3D(1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, -0.8)
+target_position = Vector3(0, 0, -5)
+
+[node name="RightSensor" type="RayCast3D" parent="Robot" unique_id=1001747622]
+transform = Transform3D(1, 0, 0, 0, 1, 0, 0, 0, 1, 0.4, 0, -0.6)
+target_position = Vector3(3, 0, -3)
+
+[node name="LeftSensor" type="RayCast3D" parent="Robot" unique_id=241649750]
+transform = Transform3D(1, 0, 0, 0, 1, 0, 0, 0, 1, -0.4, 0, -0.6)
+target_position = Vector3(-3, 0, -3)
+
+[node name="GroundSensor" type="RayCast3D" parent="Robot" unique_id=2047527201]
+transform = Transform3D(1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, -1)
+target_position = Vector3(0, -1.5, 0)
+
+[node name="FrontShapeSensor" type="ShapeCast3D" parent="Robot" unique_id=612347938]
+transform = Transform3D(1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, -0.95)
+shape = SubResource("BoxShape3D_yials")
+target_position = Vector3(0, 0, -2.2)
+collision_mask = 2
+
+[node name="FrontierPlanner" type="Node" parent="Robot" unique_id=1128517723]
+script = ExtResource("2_h2yge")
+
+[node name="AreaLight3D" type="AreaLight3D" parent="." unique_id=1798423935]
+transform = Transform3D(1, 0, 0, 0, 1, 0, 0, 0, 1, -1.0629144, 3.3544512, -2.6142216)
+visible = false
+area_range = 4096.0
+area_attenuation = 10.0
+
+[node name="DirectionalLight3D" type="DirectionalLight3D" parent="." unique_id=677686084]
+transform = Transform3D(0.8660254, -0.35355338, 0.35355338, 0, 0.70710677, 0.70710677, -0.5, -0.6123724, 0.6123724, 0, 2.75416, 0)
+light_energy = 0.7
+
+[node name="WorldEnvironment" type="WorldEnvironment" parent="." unique_id=394148662]
+environment = SubResource("Environment_cehev")
+
+[node name="Obstacle1" type="StaticBody3D" parent="." unique_id=486322880]
+collision_layer = 3
+
+[node name="MeshInstance3D" type="MeshInstance3D" parent="Obstacle1" unique_id=1679196276]
+transform = Transform3D(1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0.5, -5)
+mesh = SubResource("BoxMesh_1f6tr")
+
+[node name="CollisionShape3D" type="CollisionShape3D" parent="Obstacle1" unique_id=336557703]
+transform = Transform3D(1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0.5, -5)
+shape = SubResource("BoxShape3D_l1hvy")
+
+[node name="Obstacle2" type="StaticBody3D" parent="." unique_id=1963021378]
+collision_layer = 3
+
+[node name="MeshInstance3D" type="MeshInstance3D" parent="Obstacle2" unique_id=272255933]
+transform = Transform3D(1, 0, 0, 0, 1, 0, 0, 0, 1, 3, 0.5, -8)
+mesh = SubResource("BoxMesh_1f6tr")
+
+[node name="CollisionShape3D" type="CollisionShape3D" parent="Obstacle2" unique_id=1813337018]
+transform = Transform3D(1, 0, 0, 0, 1, 0, 0, 0, 1, 3, 0.5, -8)
+shape = SubResource("BoxShape3D_0xm2m")
+
+[node name="Obstacle3" type="StaticBody3D" parent="." unique_id=1872743837]
+collision_layer = 3
+
+[node name="MeshInstance3D" type="MeshInstance3D" parent="Obstacle3" unique_id=1507549485]
+transform = Transform3D(1, 0, 0, 0, 1, 0, 0, 0, 1, -3, 0.5, -8)
+mesh = SubResource("BoxMesh_1f6tr")
+
+[node name="CollisionShape3D" type="CollisionShape3D" parent="Obstacle3" unique_id=947196118]
+transform = Transform3D(1, 0, 0, 0, 1, 0, 0, 0, 1, -3, 0.5, -8)
+shape = SubResource("BoxShape3D_1f6tr")
+
+[node name="Heatmap" type="MultiMeshInstance3D" parent="." unique_id=1109123489]
+script = ExtResource("2_0xm2m")
+
+[node name="MapCamera" type="Camera3D" parent="." unique_id=1758269999]
+transform = Transform3D(1, 0, 0, 0, -4.371139e-08, 1, 0, -1, -4.371139e-08, 0, 25, 0)
+current = true
+
+[node name="FrontierPathView" type="MeshInstance3D" parent="." unique_id=1030541881]
+script = ExtResource("4_1bvp3")

@@ -1,0 +1,48 @@
+# Godot generated files
+.godot/
+*.translation
+
+# OS generated files
+.DS_Store
+Thumbs.db
+
+# Editor settings
+.vscode/
+.idea/
+*~
+*.swp
+
+# Build files
+/build/
+/exports/
+*.pck
+*.exe
+*.x86_64
+
+# Experiment outputs
+/outputs/
+/logs/
+/results/
+*.log
+exploration_*.csv
+edge_experience_*.csv
+strategy_evaluation_*.csv
+context_evaluation_*.csv
+context_summary_*.csv
+shadow_decisions_*.csv
+
+# Backup files
+/backups/
+*.zip
+*.bak
+
+# Credentials
+.env
+.env.*
+!.env.example
+
+# Python (for analysis scripts)
+.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
