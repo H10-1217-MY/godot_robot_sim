@@ -246,6 +246,22 @@ var shadow_csv: FileAccess = null
 var shadow_decisions: int = 0
 var shadow_comparisons: int = 0
 var shadow_alternative_recommendations: int = 0
+# Baseline 12.5: persistent strategy evidence, separate from run-local counters.
+@export var enable_persistent_strategy_memory: bool = true
+@export var memory_same_environment_only: bool = false
+const MEMORY_DIRECTORY: String = "user://strategy_memory_v1"
+const MEMORY_SCHEMA: String = "context_strategy_v1"
+var memory_active: bool = false
+var memory_prior_buckets: Dictionary = {}
+var memory_prior_runs_by_bucket: Dictionary = {}
+var memory_loaded_runs: int = 0
+var memory_loaded_ids: Dictionary = {}
+var memory_environment: String = ""
+var memory_run_id: String = ""
+var memory_settings: String = ""
+var memory_summary_path: String = ""
+var memory_saved: bool = false
+var memory_interrupted: bool = false
 const CONTEXT_STAGES: Array[String] = ["C00_50", "C50_70", "C70_80", "C80_PLUS"]
 const CONTEXT_NEAR: Array[String] = ["N0_1", "N2", "N3_PLUS"]
 const CONTEXT_START_KEYS: Array[String] = [
@@ -574,6 +590,8 @@ func _physics_process(delta: float) -> void:
 	if Input.is_action_just_pressed("toggle_auto"):
 		if auto_mode and context_evaluation_active:
 			context_close_episode("AUTO_OFF")
+			if memory_active and hybrid_mode != 3:
+				memory_interrupted = true
 		auto_mode = not auto_mode
 		avoiding = false
 		clear_time = 0.0
@@ -731,6 +749,8 @@ func _physics_process(delta: float) -> void:
 		velocity = Vector3.ZERO
 		if context_evaluation_active:
 			context_close_episode("COMPLETE")
+		if memory_active:
+			memory_save_completed_run()
 		print_grid_report()
 		print_navigation_debug()
 		return
@@ -1387,12 +1407,17 @@ func _ready() -> void:
 	shadow_selection_active = enable_shadow_strategy_selection and context_evaluation_active
 	if shadow_selection_active:
 		mode_label = "baseline12_4_hybrid_shape_shadow_selection" if use_shape_cast else "baseline12_4_hybrid_ray_shadow_selection"
+	memory_active = enable_persistent_strategy_memory and shadow_selection_active
+	if memory_active:
+		mode_label = "baseline12_5_hybrid_shape_persistent_memory" if use_shape_cast else "baseline12_5_hybrid_ray_persistent_memory"
 	var experiment_name: String = get_experiment_name()
 	if strategy_evaluation_active:
 		strategy_csv_path = "user://strategy_evaluation_%s_%s_%s.csv" % [experiment_name, mode_label, timestamp]
 		strategy_initialize()
 	if context_evaluation_active:
 		context_initialize(experiment_name, mode_label, timestamp)
+	if memory_active:
+		memory_initialize(experiment_name, mode_label, timestamp)
 	if shadow_selection_active:
 		shadow_initialize(experiment_name, mode_label, timestamp)
 	if is_success_memory_active():
@@ -1890,6 +1915,8 @@ func context_close_episode(reason: String) -> void:
 	context_episode.clear()
 	context_stats.clear()
 	context_write_summary()
+	if memory_active:
+		memory_write_summary()
 
 
 func context_write_summary() -> void:
@@ -1975,6 +2002,12 @@ func shadow_initialize(experiment_name: String, mode_label: String, timestamp: S
 			"compared", "shadow_choice", "choice_differs", "reason", "rule_mean", "best_qualified_mean",
 			"advantage", "required_advantage", "comparisons_total", "alternatives_total"
 		]))
+		if memory_active:
+			for mode_name in STRATEGY_NAMES:
+				var prefix: String = mode_name.to_lower() + "_"
+				header.append(prefix + "prior_valid_samples")
+				header.append(prefix + "current_valid_samples")
+			header.append("memory_loaded_runs")
 		shadow_csv.store_csv_line(header)
 		shadow_csv.flush()
 		print("仮想戦略判断CSV保存先: ", ProjectSettings.globalize_path(path_name))
@@ -2008,6 +2041,8 @@ func shadow_record_decision(episode: Dictionary, safety_active: bool) -> void:
 	for i in range(3):
 		var key: String = "%s|%s|%s" % [stage, near_bin, STRATEGY_NAMES[i]]
 		var bucket: Dictionary = context_buckets.get(key, {})
+		if memory_active:
+			bucket = memory_merge_buckets(memory_prior_buckets.get(key, {}), bucket)
 		var n: int = int(bucket.get("valid_samples", 0))
 		var mean: float = float(bucket.get("mean", 0.0))
 		var sd: String = ""
@@ -2082,9 +2117,279 @@ func shadow_record_decision(episode: Dictionary, safety_active: bool) -> void:
 			"%.6f" % qualified_value if qualified_best >= 0 else "", "%.6f" % advantage if compared else "",
 			"%.6f" % required if compared else "", str(shadow_comparisons), str(shadow_alternative_recommendations)
 		]))
+		if memory_active:
+			for mode_name in STRATEGY_NAMES:
+				var memory_key: String = "%s|%s|%s" % [stage, near_bin, mode_name]
+				var prior: Dictionary = memory_prior_buckets.get(memory_key, {})
+				var current: Dictionary = context_buckets.get(memory_key, {})
+				row.append(str(int(prior.get("valid_samples", 0))))
+				row.append(str(int(current.get("valid_samples", 0))))
+			row.append(str(memory_loaded_runs))
 		shadow_csv.store_csv_line(row)
 		shadow_csv.flush()
 	print("[Baseline12.4] 判断 #%d | %.3fs | %s %s | 実際:%s 仮想:%s | 比較可能:%d | 理由:%s | 比較累積:%d 相違累積:%d" % [
 		shadow_decisions, float(episode["start_s"]), stage, near_bin, rule_name, STRATEGY_NAMES[choice], qualified_count,
 		reason, shadow_comparisons, shadow_alternative_recommendations
 	])
+
+
+# ===== Baseline 12.5: immutable completed-run files; no map or edge memory =====
+func memory_settings_signature() -> String:
+	var settings: Dictionary = {"physics_ticks_per_second": str(Engine.physics_ticks_per_second)}
+	settings["robot.move_speed"] = str(move_speed)
+	settings["robot.turn_speed"] = str(turn_speed)
+	settings["robot.wheel_radius"] = str(wheel_radius)
+	settings["robot.wheel_distance"] = str(wheel_distance)
+	settings["robot.safe_distance"] = str(safe_distance)
+	settings["robot.grid_size"] = str(grid_size)
+	settings["robot.grid_window_seconds"] = str(grid_window_seconds)
+	settings["robot.grid_report_interval"] = str(grid_report_interval)
+	settings["robot.efficiency_threshold"] = str(efficiency_threshold)
+	settings["robot.stuck_time_limit"] = str(stuck_time_limit)
+	settings["robot.escape_turn_duration"] = str(escape_turn_duration)
+	settings["robot.enable_exploration_recovery"] = str(enable_exploration_recovery)
+	settings["robot.exploration_rate_threshold"] = str(exploration_rate_threshold)
+	settings["robot.exploration_new_cells_limit"] = str(exploration_new_cells_limit)
+	settings["robot.exploration_confirm_reports"] = str(exploration_confirm_reports)
+	settings["robot.exploration_turn_duration"] = str(exploration_turn_duration)
+	settings["robot.exploration_cooldown"] = str(exploration_cooldown)
+	settings["robot.use_shape_cast"] = str(use_shape_cast)
+	settings["robot.enable_frontier_navigation"] = str(enable_frontier_navigation)
+	settings["robot.enable_visit_guidance"] = str(enable_visit_guidance)
+	settings["robot.guidance_decision_interval"] = str(guidance_decision_interval)
+	settings["robot.guidance_scan_distance"] = str(guidance_scan_distance)
+	settings["robot.guidance_body_half_width"] = str(guidance_body_half_width)
+	settings["robot.guidance_floor_margin"] = str(guidance_floor_margin)
+	settings["robot.guidance_turn_deadzone_degrees"] = str(guidance_turn_deadzone_degrees)
+	settings["robot.enable_hybrid_navigation"] = str(enable_hybrid_navigation)
+	settings["robot.hybrid_scan_interval"] = str(hybrid_scan_interval)
+	settings["robot.hybrid_min_local_seconds"] = str(hybrid_min_local_seconds)
+	settings["robot.hybrid_min_frontier_seconds"] = str(hybrid_min_frontier_seconds)
+	settings["robot.hybrid_enter_local_cells"] = str(hybrid_enter_local_cells)
+	settings["robot.hybrid_exit_local_cells"] = str(hybrid_exit_local_cells)
+	settings["robot.hybrid_local_stagnation_seconds"] = str(hybrid_local_stagnation_seconds)
+	settings["robot.enable_goal_recovery"] = str(enable_goal_recovery)
+	settings["robot.enable_reexplore"] = str(enable_reexplore)
+	settings["robot.reexplore_no_goal_seconds"] = str(reexplore_no_goal_seconds)
+	settings["robot.reexplore_evaluation_seconds"] = str(reexplore_evaluation_seconds)
+	settings["robot.reexplore_window_seconds"] = str(reexplore_window_seconds)
+	settings["robot.enable_exploration_completion"] = str(enable_exploration_completion)
+	settings["robot.completion_max_new_cells"] = str(completion_max_new_cells)
+	settings["robot.completion_required_low_windows"] = str(completion_required_low_windows)
+	settings["robot.deferred_completion_min_coverage"] = str(deferred_completion_min_coverage)
+	settings["robot.enable_strategy_evaluation"] = str(enable_strategy_evaluation)
+	settings["robot.enable_context_evaluation"] = str(enable_context_evaluation)
+	settings["robot.context_window_seconds"] = str(context_window_seconds)
+	settings["robot.context_min_sample_seconds"] = str(context_min_sample_seconds)
+	settings["planner.scan_interval"] = str(frontier_planner.scan_interval)
+	settings["planner.scan_range"] = str(frontier_planner.scan_range)
+	settings["planner.scan_ray_count"] = str(frontier_planner.scan_ray_count)
+	settings["planner.scan_height"] = str(frontier_planner.scan_height)
+	settings["planner.scan_step"] = str(frontier_planner.scan_step)
+	settings["planner.plan_interval"] = str(frontier_planner.plan_interval)
+	settings["planner.map_cell_size"] = str(frontier_planner.map_cell_size)
+	settings["planner.floor_half_extent"] = str(frontier_planner.floor_half_extent)
+	settings["planner.robot_clearance"] = str(frontier_planner.robot_clearance)
+	settings["planner.waypoint_arrival_radius"] = str(frontier_planner.waypoint_arrival_radius)
+	settings["planner.recovery_window_seconds"] = str(frontier_planner.recovery_window_seconds)
+	settings["planner.recovery_min_movement"] = str(frontier_planner.recovery_min_movement)
+	settings["planner.recovery_exclusion_seconds"] = str(frontier_planner.recovery_exclusion_seconds)
+	settings["planner.enable_failure_memory"] = str(frontier_planner.enable_failure_memory)
+	settings["planner.recovery_max_exclusion_seconds"] = str(frontier_planner.recovery_max_exclusion_seconds)
+	settings["planner.enable_edge_memory"] = str(frontier_planner.enable_edge_memory)
+	settings["planner.edge_failure_penalty"] = str(frontier_planner.edge_failure_penalty)
+	settings["planner.edge_max_penalty"] = str(frontier_planner.edge_max_penalty)
+	settings["planner.edge_max_reroutes_per_goal"] = str(frontier_planner.edge_max_reroutes_per_goal)
+	settings["planner.enable_edge_blocking"] = str(frontier_planner.enable_edge_blocking)
+	settings["planner.edge_block_seconds"] = str(frontier_planner.edge_block_seconds)
+	settings["planner.enable_adaptive_edge_blocking"] = str(frontier_planner.enable_adaptive_edge_blocking)
+	settings["planner.adaptive_edge_block_max_seconds"] = str(frontier_planner.adaptive_edge_block_max_seconds)
+	settings["planner.enable_edge_deferral"] = str(frontier_planner.enable_edge_deferral)
+	settings["planner.edge_deferral_failure_limit"] = str(frontier_planner.edge_deferral_failure_limit)
+	settings["planner.enable_success_memory"] = str(frontier_planner.enable_success_memory)
+	settings["planner.enable_success_cost_recovery"] = str(frontier_planner.enable_success_cost_recovery)
+	settings["planner.edge_success_recovery_credit"] = str(frontier_planner.edge_success_recovery_credit)
+	settings["planner.enable_exploration_diagnostics"] = str(frontier_planner.enable_exploration_diagnostics)
+	return JSON.stringify(settings)
+
+
+func memory_merge_buckets(a: Dictionary, b: Dictionary) -> Dictionary:
+	# Parallel Welford merge. Never modify either input dictionary.
+	var n_a: int = int(a.get("valid_samples", 0))
+	var n_b: int = int(b.get("valid_samples", 0))
+	var n: int = n_a + n_b
+	var mean_a: float = float(a.get("mean", 0.0))
+	var mean_b: float = float(b.get("mean", 0.0))
+	var difference: float = mean_b - mean_a
+	var merged: Dictionary = {"samples": int(a.get("samples", 0)) + int(b.get("samples", 0)),
+		"valid_samples": n, "mean": 0.0, "m2": 0.0}
+	if n > 0:
+		merged["mean"] = mean_a + difference * float(n_b) / float(n)
+		merged["m2"] = float(a.get("m2", 0.0)) + float(b.get("m2", 0.0)) + difference * difference * float(n_a) * float(n_b) / float(n)
+	for key in STRATEGY_KEYS:
+		if key == "time_s" or key == "distance_m" or key == "avoidance_s":
+			merged[key] = float(a.get(key, 0.0)) + float(b.get(key, 0.0))
+		else:
+			merged[key] = int(a.get(key, 0)) + int(b.get(key, 0))
+	return merged
+
+
+func memory_number_valid(value: Variant, integer_only: bool = false) -> bool:
+	if typeof(value) != TYPE_INT and typeof(value) != TYPE_FLOAT:
+		return false
+	var number: float = float(value)
+	return is_finite(number) and number >= 0.0 and number <= 1000000000000.0 and (not integer_only or number == floor(number))
+
+
+func memory_bucket_valid(bucket: Variant) -> bool:
+	if not bucket is Dictionary:
+		return false
+	for key in ["samples", "valid_samples", "mean", "m2"]:
+		if not memory_number_valid(bucket.get(key), key == "samples" or key == "valid_samples"):
+			return false
+	if int(bucket["samples"]) <= 0 or int(bucket["valid_samples"]) > int(bucket["samples"]):
+		return false
+	if int(bucket["valid_samples"]) == 0 and (float(bucket["mean"]) != 0.0 or float(bucket["m2"]) != 0.0):
+		return false
+	for key in STRATEGY_KEYS:
+		if not memory_number_valid(bucket.get(key), key != "time_s" and key != "distance_m" and key != "avoidance_s"):
+			return false
+	return float(bucket["time_s"]) > 0.0 and float(bucket["avoidance_s"]) <= float(bucket["time_s"]) + 0.000001
+
+
+func memory_initialize(experiment_name: String, mode_label: String, timestamp: String) -> void:
+	memory_environment = experiment_name
+	memory_run_id = "%s_%d_%d" % [timestamp, OS.get_process_id(), Time.get_ticks_usec()]
+	memory_settings = memory_settings_signature()
+	memory_summary_path = "user://memory_summary_%s_%s_%s.csv" % [experiment_name, mode_label, timestamp]
+	var directory_path: String = ProjectSettings.globalize_path(MEMORY_DIRECTORY)
+	var error: Error = DirAccess.make_dir_recursive_absolute(directory_path)
+	if error != OK and not DirAccess.dir_exists_absolute(directory_path):
+		push_warning("[Baseline12.5] 記憶フォルダを作成できません。今回の経験だけで判断します")
+		return
+	var directory: DirAccess = DirAccess.open(MEMORY_DIRECTORY)
+	if directory == null:
+		push_warning("[Baseline12.5] 記憶フォルダを開けません")
+		return
+	var names: PackedStringArray = directory.get_files()
+	names.sort()
+	for filename in names:
+		if filename.begins_with("run_") and filename.ends_with(".json"):
+			memory_load_run(filename)
+	memory_write_summary()
+	print("[Baseline12.5] 経験読込: %d実験 | 同一環境限定:%s | 保存先:%s" % [memory_loaded_runs, str(memory_same_environment_only), directory_path])
+
+
+func memory_load_run(filename: String) -> void:
+	var file: FileAccess = FileAccess.open(MEMORY_DIRECTORY.path_join(filename), FileAccess.READ)
+	if file == null:
+		push_warning("[Baseline12.5] 読込失敗: " + filename)
+		return
+	if file.get_length() > 1048576:
+		file.close()
+		push_warning("[Baseline12.5] サイズ上限超過: " + filename)
+		return
+	var parsed: Variant = JSON.parse_string(file.get_as_text())
+	file.close()
+	if not parsed is Dictionary:
+		push_warning("[Baseline12.5] JSON不正: " + filename)
+		return
+	var data: Dictionary = parsed
+	if data.get("schema", "") != MEMORY_SCHEMA or data.get("settings", "") != memory_settings:
+		print("[Baseline12.5] 設定/形式が異なるため除外: ", filename)
+		return
+	var run_id: String = str(data.get("run_id", ""))
+	var environment_name: String = str(data.get("environment", ""))
+	if run_id.is_empty() or environment_name.is_empty() or filename != "run_" + run_id + ".json" or memory_loaded_ids.has(run_id) or run_id == memory_run_id:
+		push_warning("[Baseline12.5] 実験ID不正/重複: " + filename)
+		return
+	if memory_same_environment_only and environment_name != memory_environment:
+		return
+	if str(data.get("completion_reason", "")) not in ["LOW_PROGRESS_AND_NO_MAP_TARGETS", "LOW_PROGRESS_WITH_DEFERRED"]:
+		push_warning("[Baseline12.5] 完了記録ではない: " + filename)
+		return
+	var stored: Variant = data.get("buckets")
+	if not stored is Dictionary or stored.is_empty() or stored.size() > 36:
+		push_warning("[Baseline12.5] 評価データ不正: " + filename)
+		return
+	# Validate the entire record before merging any part of it.
+	var episode_total: int = 0
+	for key in stored.keys():
+		var parts: PackedStringArray = str(key).split("|")
+		if parts.size() != 3 or parts[0] not in CONTEXT_STAGES or parts[1] not in CONTEXT_NEAR or parts[2] not in STRATEGY_NAMES or not memory_bucket_valid(stored[key]):
+			push_warning("[Baseline12.5] 評価区分不正: " + filename)
+			return
+		episode_total += int(stored[key]["samples"])
+	if not memory_number_valid(data.get("episode_count"), true) or episode_total != int(data["episode_count"]):
+		push_warning("[Baseline12.5] 区間数不一致: " + filename)
+		return
+	for key in stored.keys():
+		memory_prior_buckets[key] = memory_merge_buckets(memory_prior_buckets.get(key, {}), stored[key])
+		if int(stored[key]["valid_samples"]) > 0:
+			memory_prior_runs_by_bucket[key] = int(memory_prior_runs_by_bucket.get(key, 0)) + 1
+	memory_loaded_ids[run_id] = true
+	memory_loaded_runs += 1
+	print("[Baseline12.5] 読込: %s | %s | %d区間" % [run_id, environment_name, episode_total])
+
+
+func memory_save_completed_run() -> void:
+	if memory_saved or context_buckets.is_empty():
+		return
+	if memory_interrupted:
+		print("[Baseline12.5] 中断を含む実験のため記憶保存を省略")
+		return
+	var data: Dictionary = {"schema": MEMORY_SCHEMA, "run_id": memory_run_id,
+		"environment": memory_environment, "settings": memory_settings,
+		"completion_reason": completion_reason, "elapsed_s": grid_elapsed,
+		"episode_count": context_episode_count, "buckets": context_buckets}
+	var target: String = MEMORY_DIRECTORY.path_join("run_" + memory_run_id + ".json")
+	var temporary: String = target + ".tmp"
+	if FileAccess.file_exists(target):
+		push_warning("[Baseline12.5] 同じ実験IDが存在するため上書きしません")
+		return
+	var file: FileAccess = FileAccess.open(temporary, FileAccess.WRITE)
+	if file == null:
+		push_warning("[Baseline12.5] 記憶保存失敗")
+		return
+	file.store_string(JSON.stringify(data, "\t", true, true))
+	file.flush()
+	var error: Error = file.get_error()
+	file.close()
+	if error != OK:
+		push_warning("[Baseline12.5] 記憶書込失敗")
+		return
+	error = DirAccess.rename_absolute(ProjectSettings.globalize_path(temporary), ProjectSettings.globalize_path(target))
+	if error != OK:
+		push_warning("[Baseline12.5] 記憶ファイル確定失敗")
+		return
+	memory_saved = true
+	print("[Baseline12.5] 経験保存: %s | %d区間 | 今回分のみ" % [ProjectSettings.globalize_path(target), context_episode_count])
+
+
+func memory_write_summary() -> void:
+	var file: FileAccess = FileAccess.open(memory_summary_path, FileAccess.WRITE)
+	if file == null:
+		push_warning("[Baseline12.5] 記憶集計CSVを作成できません")
+		return
+	file.store_csv_line(PackedStringArray(["elapsed_s", "stage", "near_bin", "mode", "loaded_runs",
+		"prior_runs_with_valid_samples", "prior_samples", "prior_valid_samples", "current_samples", "current_valid_samples",
+		"combined_samples", "combined_valid_samples", "prior_mean", "current_mean", "combined_mean", "combined_std",
+		"combined_time_s", "combined_distance_m", "combined_new_cells"]))
+	for stage in CONTEXT_STAGES:
+		for near_bin in CONTEXT_NEAR:
+			for mode_name in STRATEGY_NAMES:
+				var key: String = "%s|%s|%s" % [stage, near_bin, mode_name]
+				var prior: Dictionary = memory_prior_buckets.get(key, {})
+				var current: Dictionary = context_buckets.get(key, {})
+				var combined: Dictionary = memory_merge_buckets(prior, current)
+				var n: int = int(combined["valid_samples"])
+				file.store_csv_line(PackedStringArray(["%.6f" % grid_elapsed, stage, near_bin, mode_name, str(memory_loaded_runs),
+					str(memory_prior_runs_by_bucket.get(key, 0)), str(prior.get("samples", 0)), str(prior.get("valid_samples", 0)),
+					str(current.get("samples", 0)), str(current.get("valid_samples", 0)), str(combined["samples"]), str(n),
+					"%.6f" % float(prior["mean"]) if int(prior.get("valid_samples", 0)) > 0 else "",
+					"%.6f" % float(current["mean"]) if int(current.get("valid_samples", 0)) > 0 else "",
+					"%.6f" % float(combined["mean"]) if n > 0 else "",
+					"%.6f" % sqrt(maxf(0.0, float(combined["m2"]) / float(n - 1))) if n >= 2 else "",
+					"%.6f" % float(combined["time_s"]), "%.6f" % float(combined["distance_m"]), str(combined["new_cells"])]))
+	file.flush()
+	file.close()
