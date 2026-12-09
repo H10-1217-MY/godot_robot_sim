@@ -284,6 +284,32 @@ var trial_total_seconds: float = 0.0
 var trial_total_new: int = 0
 var trial_end_requested: String = ""
 
+# Baseline 12.7: arbitration BEFORE normal rule transitions.
+@export var enable_policy_experiment: bool = true
+@export var enable_learned_strategy_selection: bool = true
+@export var policy_freeze_memory: bool = true
+@export_range(5.0, 30.0, 1.0) var policy_hold_seconds: float = 30.0
+@export_range(0.0, 300.0, 5.0) var policy_warmup_seconds: float = 30.0
+@export_range(10.0, 300.0, 5.0) var policy_cooldown_seconds: float = 60.0
+@export_range(1, 10, 1) var policy_max_per_run: int = 4
+const POLICY_MEMORY_DIRECTORY: String = "user://strategy_memory_v3_policy"
+const POLICY_NAME: String = "bounded_transition_arbitration_v1"
+var policy_experiment_active: bool = false
+var policy_logging_ready: bool = false
+var policy_running: bool = false
+var policy_decision_csv: FileAccess = null
+var policy_hold_csv: FileAccess = null
+var policy_info: Dictionary = {}
+var policy_attempted_keys: Dictionary = {}
+var policy_next_allowed_at: float = 0.0
+var policy_decision_count: int = 0
+var policy_comparison_count: int = 0
+var policy_prefer_count: int = 0
+var policy_hold_count: int = 0
+var policy_valid_count: int = 0
+var policy_total_seconds: float = 0.0
+var policy_total_new: int = 0
+
 const CONTEXT_STAGES: Array[String] = ["C00_50", "C50_70", "C70_80", "C80_PLUS"]
 const CONTEXT_NEAR: Array[String] = ["N0_1", "N2", "N3_PLUS"]
 const CONTEXT_START_KEYS: Array[String] = [
@@ -475,7 +501,7 @@ func update_reexplore(delta: float) -> Vector2:
 				completion_low_windows = 0
 				completion_window_eligible = false
 				completion_last_gate = "NOT_ON_FLOOR"
-		if reexplore_last_state == "TARGETS_AVAILABLE":
+		if reexplore_last_state == "TARGETS_AVAILABLE" and policy_allow_transition(1, summary):
 			# BFS indicates a candidate, not physical success. Replan normally.
 			if is_exploration_completion_active():
 				completion_low_windows = 0
@@ -521,6 +547,7 @@ func update_hybrid_navigation(delta: float) -> Vector2:
 			if (
 				hybrid_mode_elapsed >= hybrid_min_local_seconds
 				and hybrid_local_stagnation_elapsed >= hybrid_local_stagnation_seconds
+				and policy_allow_transition(1)
 			):
 				print("[Hybrid06-delay] 低候補状態 %.1f秒継続 → FRONTIER" % hybrid_local_stagnation_elapsed)
 				switch_hybrid_mode(1)
@@ -536,6 +563,7 @@ func update_hybrid_navigation(delta: float) -> Vector2:
 				and hybrid_near_unvisited >= hybrid_enter_local_cells
 				and goal_done
 				and not frontier_planner.recovery_replan_pending
+				and policy_allow_transition(0)
 			):
 				switch_hybrid_mode(0)
 
@@ -568,6 +596,8 @@ func update_hybrid_navigation(delta: float) -> Vector2:
 func switch_hybrid_mode(next_mode: int) -> void:
 	if next_mode == hybrid_mode:
 		return
+	if policy_running:
+		policy_finish("MODE_CHANGE")
 	hybrid_mode = next_mode
 	reexplore_no_goal_elapsed = 0.0
 	hybrid_mode_elapsed = 0.0
@@ -611,6 +641,8 @@ func _physics_process(delta: float) -> void:
 	# 自動運転の切り替え
 	if Input.is_action_just_pressed("toggle_auto"):
 		if auto_mode and context_evaluation_active:
+			if policy_running:
+				policy_finish("AUTO_OFF")
 			if trial_running:
 				trial_finish("AUTO_OFF")
 			context_close_episode("AUTO_OFF")
@@ -846,6 +878,8 @@ func _physics_process(delta: float) -> void:
 		update_grid_tracking(delta)
 		if trial_running:
 			trial_after_frame()
+		if policy_running:
+			policy_after_frame()
 		if context_evaluation_active:
 			context_after_frame()
 
@@ -1439,10 +1473,18 @@ func _ready() -> void:
 	trials_enabled = enable_active_strategy_trials and memory_active
 	if trials_enabled:
 		mode_label = "baseline12_6_hybrid_shape_active_trials" if use_shape_cast else "baseline12_6_hybrid_ray_active_trials"
+	policy_experiment_active = enable_policy_experiment and memory_active
+	if policy_experiment_active:
+		mode_label = "baseline12_7_hybrid_shape_policy" if use_shape_cast else "baseline12_7_hybrid_ray_policy"
+		mode_label += "_learned" if enable_learned_strategy_selection else "_control"
+		mode_label += "_frozen" if policy_freeze_memory else "_online"
+		mode_label += "_trials" if trials_enabled else "_no_trials"
 	var experiment_name: String = get_experiment_name()
+	if policy_experiment_active:
+		policy_initialize(experiment_name, mode_label, timestamp)
 	if trials_enabled:
 		trial_initialize(experiment_name, mode_label, timestamp)
-		if not trials_enabled:
+		if not trials_enabled and not policy_experiment_active:
 			mode_label = "baseline12_5_hybrid_shape_persistent_memory" if use_shape_cast else "baseline12_5_hybrid_ray_persistent_memory"
 	if strategy_evaluation_active:
 		strategy_csv_path = "user://strategy_evaluation_%s_%s_%s.csv" % [experiment_name, mode_label, timestamp]
@@ -1883,13 +1925,13 @@ func context_begin_frame(safety_frame: bool = false) -> void:
 	context_stats = {}
 	for key in STRATEGY_KEYS:
 		context_stats[key] = 0.0 if key == "time_s" or key == "distance_m" or key == "avoidance_s" else 0
-	if shadow_selection_active and not trial_running:
+	if shadow_selection_active and not trial_running and not policy_running:
 		shadow_record_decision(context_episode, safety_frame)
 
 
 func context_after_frame() -> void:
-	if trial_running:
-		return # A forced trial owns exactly one context episode.
+	if trial_running or policy_running:
+		return # A trial/hold owns exactly one context episode.
 	if not context_episode.is_empty() and float(context_stats["time_s"]) + 0.000001 >= maxf(context_window_seconds, 5.0):
 		context_close_episode("WINDOW")
 
@@ -2003,6 +2045,12 @@ func context_write_summary() -> void:
 
 
 func _exit_tree() -> void:
+	if policy_running:
+		policy_finish("SCENE_EXIT")
+	if policy_decision_csv != null:
+		policy_decision_csv.close()
+	if policy_hold_csv != null:
+		policy_hold_csv.close()
 	if trial_running:
 		trial_finish("SCENE_EXIT")
 	if trial_csv != null:
@@ -2050,6 +2098,8 @@ func shadow_initialize(experiment_name: String, mode_label: String, timestamp: S
 		shadow_csv.store_csv_line(header)
 		shadow_csv.flush()
 		print("仮想戦略判断CSV保存先: ", ProjectSettings.globalize_path(path_name))
+	if policy_experiment_active:
+		print("[Baseline12.7] 仮想判断の参照: ", "保存済み経験のみ" if policy_freeze_memory else "保存済み+今回の完了区間")
 	print("[Baseline12.4] シャドーモード ON | 最低有効区間:%d | 相対改善:%.1f%% | 絶対改善:%.3fマス/s | 行動変更なし" % [
 		shadow_min_valid_samples, shadow_min_relative_gain * 100.0, shadow_min_absolute_gain
 	])
@@ -2081,7 +2131,7 @@ func shadow_record_decision(episode: Dictionary, safety_active: bool) -> void:
 		var key: String = "%s|%s|%s" % [stage, near_bin, STRATEGY_NAMES[i]]
 		var bucket: Dictionary = context_buckets.get(key, {})
 		if memory_active:
-			bucket = memory_merge_buckets(memory_prior_buckets.get(key, {}), bucket)
+			bucket = policy_evidence(key)
 		var n: int = int(bucket.get("valid_samples", 0))
 		var mean: float = float(bucket.get("mean", 0.0))
 		var sd: String = ""
@@ -2301,14 +2351,14 @@ func memory_initialize(experiment_name: String, mode_label: String, timestamp: S
 	memory_run_id = "%s_%d_%d" % [timestamp, OS.get_process_id(), Time.get_ticks_usec()]
 	memory_settings = memory_settings_signature()
 	memory_summary_path = "user://memory_summary_%s_%s_%s.csv" % [experiment_name, mode_label, timestamp]
-	var write_directory: String = TRIAL_MEMORY_DIRECTORY if trials_enabled else MEMORY_DIRECTORY
+	var write_directory: String = policy_memory_directory()
 	var directory_path: String = ProjectSettings.globalize_path(write_directory)
 	var error: Error = DirAccess.make_dir_recursive_absolute(directory_path)
 	if error != OK and not DirAccess.dir_exists_absolute(directory_path):
 		push_warning("[Baseline12.5] 記憶フォルダを作成できません。今回の経験だけで判断します")
 		return
 	memory_load_directory(MEMORY_DIRECTORY)
-	if trials_enabled:
+	if trials_enabled or policy_experiment_active:
 		memory_load_directory(TRIAL_MEMORY_DIRECTORY)
 	memory_write_summary()
 	print("[Baseline12.5] 経験読込: %d実験 | 同一環境限定:%s | 保存先:%s" % [memory_loaded_runs, str(memory_same_environment_only), directory_path])
@@ -2352,6 +2402,9 @@ func memory_load_run(filename: String, directory_name: String) -> void:
 			return
 	elif data.has("acquisition_policy"):
 		push_warning("[Baseline12.6] 通常記憶フォルダ内の試行記録を除外: " + filename)
+		return
+	if data.has("selection_policy"):
+		push_warning("[Baseline12.7] 比較実験の記録を学習元から除外: " + filename)
 		return
 	var run_id: String = str(data.get("run_id", ""))
 	var environment_name: String = str(data.get("environment", ""))
@@ -2397,7 +2450,7 @@ func memory_save_completed_run() -> void:
 		"environment": memory_environment, "settings": memory_settings,
 		"completion_reason": completion_reason, "elapsed_s": grid_elapsed,
 		"episode_count": context_episode_count, "buckets": context_buckets}
-	var write_directory: String = TRIAL_MEMORY_DIRECTORY if trials_enabled else MEMORY_DIRECTORY
+	var write_directory: String = policy_memory_directory()
 	if trials_enabled:
 		data["acquisition_policy"] = TRIAL_POLICY
 		data["trial_settings"] = trial_settings_signature()
@@ -2405,6 +2458,20 @@ func memory_save_completed_run() -> void:
 		data["trial_valid_count"] = trial_valid_count
 		data["trial_total_seconds"] = trial_total_seconds
 		data["trial_total_new_cells"] = trial_total_new
+	if policy_experiment_active:
+		var source_ids: Array = memory_loaded_ids.keys()
+		source_ids.sort()
+		data["selection_policy"] = POLICY_NAME
+		data["policy_settings"] = policy_settings_signature()
+		data["prior_run_ids"] = source_ids
+		data["policy_logging_ready"] = policy_logging_ready
+		data["policy_decision_count"] = policy_decision_count
+		data["policy_comparison_count"] = policy_comparison_count
+		data["policy_prefer_count"] = policy_prefer_count
+		data["policy_hold_count"] = policy_hold_count
+		data["policy_valid_count"] = policy_valid_count
+		data["policy_total_seconds"] = policy_total_seconds
+		data["policy_total_new_cells"] = policy_total_new
 	var target: String = write_directory.path_join("run_" + memory_run_id + ".json")
 	var temporary: String = target + ".tmp"
 	if FileAccess.file_exists(target):
@@ -2514,6 +2581,8 @@ func trial_navigation(delta: float) -> Vector2:
 
 func trial_try_start() -> void:
 	# Only at an existing context boundary; never split an ordinary sample.
+	if policy_running or (policy_experiment_active and grid_elapsed + 0.000001 < policy_next_allowed_at):
+		return
 	if not context_episode.is_empty() or trial_count >= maxi(0, trial_max_per_run) or grid_elapsed + 0.000001 < trial_next_allowed_at:
 		return
 	if hybrid_mode != 0 and hybrid_mode != 1:
@@ -2540,8 +2609,8 @@ func trial_try_start() -> void:
 	var trial_key: String = "%s|%s|%s" % [stage, near_bin, STRATEGY_NAMES[alternative]]
 	if trial_attempted_keys.has(trial_key):
 		return
-	var previous: Dictionary = memory_merge_buckets(memory_prior_buckets.get(previous_key, {}), context_buckets.get(previous_key, {}))
-	var evidence: Dictionary = memory_merge_buckets(memory_prior_buckets.get(trial_key, {}), context_buckets.get(trial_key, {}))
+	var previous: Dictionary = policy_evidence(previous_key)
+	var evidence: Dictionary = policy_evidence(trial_key)
 	var n: int = int(evidence["valid_samples"])
 	var previous_n: int = int(previous["valid_samples"])
 	# No greedy reward comparison: try a strictly under-sampled alternative.
@@ -2610,4 +2679,209 @@ func trial_finish(reason: String) -> void:
 	trial_end_requested = ""
 	trial_info.clear()
 	trial_next_allowed_at = grid_elapsed + maxf(10.0, trial_cooldown_seconds)
+	if policy_experiment_active:
+		policy_next_allowed_at = maxf(policy_next_allowed_at, trial_next_allowed_at)
 	print("[Baseline12.6] 試行終了 #%d | %s | %.3fs | 新規:%d | 有効:%s | 試行累積:%.3fs" % [trial_count, reason, seconds, new_cells, str(valid), trial_total_seconds])
+
+
+# ===== Baseline 12.7: pre-transition policy arbitration =====
+func policy_memory_directory() -> String:
+	if policy_experiment_active:
+		return POLICY_MEMORY_DIRECTORY
+	return TRIAL_MEMORY_DIRECTORY if trials_enabled else MEMORY_DIRECTORY
+
+
+func policy_evidence(key: String) -> Dictionary:
+	var prior: Dictionary = memory_prior_buckets.get(key, {})
+	if policy_experiment_active and policy_freeze_memory:
+		return memory_merge_buckets(prior, {})
+	return memory_merge_buckets(prior, context_buckets.get(key, {}))
+
+
+func policy_settings_signature() -> String:
+	return JSON.stringify({"learned_enabled": enable_learned_strategy_selection,
+		"freeze_memory": policy_freeze_memory, "trials_enabled": trials_enabled,
+		"hold_s": policy_hold_seconds, "warmup_s": policy_warmup_seconds,
+		"cooldown_s": policy_cooldown_seconds, "max_holds": policy_max_per_run,
+		"min_valid_samples": shadow_min_valid_samples, "min_relative_gain": shadow_min_relative_gain,
+		"min_absolute_gain": shadow_min_absolute_gain, "trial_settings": trial_settings_signature()})
+
+
+func policy_initialize(experiment_name: String, mode_label: String, timestamp: String) -> void:
+	var decision_path: String = "user://policy_decisions_%s_%s_%s.csv" % [experiment_name, mode_label, timestamp]
+	var hold_path: String = "user://policy_interventions_%s_%s_%s.csv" % [experiment_name, mode_label, timestamp]
+	policy_decision_csv = FileAccess.open(decision_path, FileAccess.WRITE)
+	policy_hold_csv = FileAccess.open(hold_path, FileAccess.WRITE)
+	if policy_decision_csv == null or policy_hold_csv == null:
+		push_warning("[Baseline12.7] CSV作成失敗: 活用を無効化（記憶は比較実験用に分離）")
+		return
+	policy_decision_csv.store_csv_line(PackedStringArray(["decision_id", "elapsed_s", "stage", "near_bin", "visited", "near_unvisited",
+		"diagnostic_state", "reachable_unvisited", "frontier_available", "incumbent_mode", "rule_proposal", "executed_choice",
+		"incumbent_prior_n", "incumbent_current_n", "incumbent_used_n", "incumbent_mean", "incumbent_std",
+		"proposal_prior_n", "proposal_current_n", "proposal_used_n", "proposal_mean", "proposal_std",
+		"gain", "required_gain", "compared", "prefer_incumbent", "reason", "hold_id", "memory_loaded_runs", "freeze_memory", "learned_enabled"]))
+	policy_decision_csv.flush()
+	var header: PackedStringArray = PackedStringArray(["hold_id", "decision_id", "context_episode_id", "start_s", "end_s", "end_reason",
+		"stage", "near_bin", "start_visited", "end_visited", "retained_mode", "rule_proposal", "planned_duration_s", "valid_sample"])
+	header.append_array(PackedStringArray(STRATEGY_KEYS))
+	header.append_array(PackedStringArray(["new_cells_per_s", "new_cells_per_m", "avoidance_fraction", "hold_total_s"]))
+	policy_hold_csv.store_csv_line(header)
+	policy_hold_csv.flush()
+	policy_logging_ready = true
+	policy_next_allowed_at = maxf(0.0, policy_warmup_seconds)
+	print("[Baseline12.7] 比較実験 ON | 活用:%s | 固定記憶:%s | 最大:%d回 | 継続:%.1fs" % [str(enable_learned_strategy_selection), str(policy_freeze_memory), policy_max_per_run, policy_hold_seconds])
+	print("戦略選択CSV保存先: ", ProjectSettings.globalize_path(decision_path))
+	print("活用区間CSV保存先: ", ProjectSettings.globalize_path(hold_path))
+
+
+func policy_std(bucket: Dictionary) -> String:
+	var n: int = int(bucket.get("valid_samples", 0))
+	return "%.6f" % sqrt(maxf(0.0, float(bucket.get("m2", 0.0)) / float(n - 1))) if n >= 2 else ""
+
+
+func policy_allow_transition(proposed: int, supplied_summary: Dictionary = {}) -> bool:
+	# True means the ordinary rule proceeds unchanged. Never called on a
+	# completion or a no-target REEXPLORE entry. The incumbent is retained,
+	# so no unfinished goal is cancelled and no forced planner reset occurs.
+	if not policy_experiment_active or not policy_logging_ready or context_episode_csv == null:
+		return true
+	var incumbent: int = hybrid_mode
+	if incumbent < 0 or incumbent >= 3 or proposed < 0 or proposed >= 3 or incumbent == proposed:
+		return true
+	var summary: Dictionary = supplied_summary
+	if summary.is_empty():
+		summary = frontier_planner.build_exploration_diagnostics()["summary"]
+	var near_count: int = count_safe_nearby_unvisited_cells()
+	var visited: int = context_visited_count()
+	var stage: String = context_stage(visited)
+	var near_bin: String = context_near_bin(near_count)
+	var has_targets: bool = str(summary["state"]) == "TARGETS_AVAILABLE" and int(summary["reachable_unvisited"]) + int(summary["frontier_available"]) > 0
+	# Retain LOCAL only if a nearby safe unvisited cell exists; FRONTIER
+	# requires targets. REEXPLORE continues its own completion checks.
+	var incumbent_eligible: bool = has_targets and (incumbent != 0 or near_count > 0)
+	var proposed_eligible: bool = has_targets and (proposed != 0 or near_count > 0)
+	var safe_now: bool = is_on_floor() and not avoiding and escape_turn_timer <= 0.0 and exploration_turn_timer <= 0.0 and not frontier_planner.recovery_replan_pending
+	if policy_running:
+		if safe_now and incumbent_eligible and proposed == int(policy_info["proposal"]) and grid_elapsed - float(policy_info["start_s"]) + 0.000001 < float(policy_info["duration"]):
+			return false
+		policy_finish("TRANSITION_RELEASE")
+		return true
+	var incumbent_key: String = "%s|%s|%s" % [stage, near_bin, STRATEGY_NAMES[incumbent]]
+	var proposed_key: String = "%s|%s|%s" % [stage, near_bin, STRATEGY_NAMES[proposed]]
+	var attempted_key: String = incumbent_key + ">" + STRATEGY_NAMES[proposed]
+	var incumbent_evidence: Dictionary = policy_evidence(incumbent_key)
+	var proposed_evidence: Dictionary = policy_evidence(proposed_key)
+	var decision_current_counts: Dictionary = {
+		incumbent_key: int(context_buckets.get(incumbent_key, {}).get("valid_samples", 0)),
+		proposed_key: int(context_buckets.get(proposed_key, {}).get("valid_samples", 0))}
+	var incumbent_n: int = int(incumbent_evidence["valid_samples"])
+	var proposed_n: int = int(proposed_evidence["valid_samples"])
+	var incumbent_mean: float = float(incumbent_evidence["mean"])
+	var proposed_mean: float = float(proposed_evidence["mean"])
+	var gain: float = incumbent_mean - proposed_mean
+	var required_gain: float = maxf(maxf(0.0, shadow_min_absolute_gain), maxf(0.0, shadow_min_relative_gain) * proposed_mean)
+	var duration: float = minf(clampf(policy_hold_seconds, 5.0, 30.0), maxf(context_window_seconds, 5.0))
+	var reason: String = ""
+	var compared: bool = false
+	var prefer_incumbent: bool = false
+	var apply_hold: bool = false
+	if trial_running:
+		reason = "ACTIVE_TRIAL"
+	elif not safe_now:
+		reason = "SAFETY_OR_RECOVERY"
+	elif not incumbent_eligible or not proposed_eligible:
+		reason = "STRATEGY_NOT_ELIGIBLE"
+	elif incumbent_n < maxi(1, shadow_min_valid_samples) or proposed_n < maxi(1, shadow_min_valid_samples):
+		reason = "INSUFFICIENT_EVIDENCE"
+	else:
+		compared = true
+		prefer_incumbent = gain > 0.000000001 and gain + 0.000000001 >= required_gain
+		if not prefer_incumbent:
+			reason = "RULE_BEST_OR_GAIN_TOO_SMALL"
+		elif not enable_learned_strategy_selection:
+			reason = "CONTROL_ONLY"
+		elif policy_hold_count >= maxi(0, policy_max_per_run):
+			reason = "RUN_LIMIT"
+		elif grid_elapsed + 0.000001 < maxf(policy_next_allowed_at, trial_next_allowed_at):
+			reason = "WARMUP_OR_COOLDOWN"
+		elif policy_attempted_keys.has(attempted_key):
+			reason = "ALREADY_TRIED"
+		elif duration + 0.000001 < context_min_sample_seconds:
+			reason = "DURATION_TOO_SHORT"
+		else:
+			reason = "RETAIN_BY_EXPERIENCE"
+			apply_hold = true
+	policy_decision_count += 1
+	if compared:
+		policy_comparison_count += 1
+	if prefer_incumbent:
+		policy_prefer_count += 1
+	if apply_hold:
+		# Close only the preceding ordinary sample. Decision values above
+		# use only closed episodes; no reward from the new hold leaks in.
+		context_close_episode("POLICY_BOUNDARY")
+		policy_hold_count += 1
+		policy_attempted_keys[attempted_key] = true
+		policy_running = true
+		policy_info = {"start_s": grid_elapsed, "duration": duration, "mode": incumbent, "proposal": proposed,
+			"stage": stage, "near_bin": near_bin, "start_visited": visited, "decision_id": policy_decision_count,
+			"episode_id": context_episode_count + 1}
+	var row: PackedStringArray = PackedStringArray([str(policy_decision_count), "%.6f" % grid_elapsed, stage, near_bin, str(visited), str(near_count),
+		str(summary["state"]), str(summary["reachable_unvisited"]), str(summary["frontier_available"]),
+		STRATEGY_NAMES[incumbent], STRATEGY_NAMES[proposed], STRATEGY_NAMES[incumbent if apply_hold else proposed]])
+	# Log the counts at the decision, before the optional boundary close.
+	for item in [incumbent_key, proposed_key]:
+		var key: String = str(item)
+		var bucket: Dictionary = incumbent_evidence if key == incumbent_key else proposed_evidence
+		var prior_n: int = int(memory_prior_buckets.get(key, {}).get("valid_samples", 0))
+		var current_n: int = int(decision_current_counts[key])
+		row.append_array(PackedStringArray([str(prior_n), str(current_n), str(bucket["valid_samples"]),
+			"%.6f" % float(bucket["mean"]) if int(bucket["valid_samples"]) > 0 else "", policy_std(bucket)]))
+	row.append_array(PackedStringArray(["%.6f" % gain if compared else "", "%.6f" % required_gain if compared else "",
+		str(int(compared)), str(int(prefer_incumbent)), reason, str(policy_hold_count) if apply_hold else "",
+		str(memory_loaded_runs), str(int(policy_freeze_memory)), str(int(enable_learned_strategy_selection))]))
+	policy_decision_csv.store_csv_line(row)
+	policy_decision_csv.flush()
+	print("[Baseline12.7] 判断 #%d | %.3fs | %s %s | %s → %s | 選択:%s | %s" % [policy_decision_count, grid_elapsed,
+		stage, near_bin, STRATEGY_NAMES[incumbent], STRATEGY_NAMES[proposed], STRATEGY_NAMES[incumbent if apply_hold else proposed], reason])
+	return not apply_hold
+
+
+func policy_after_frame() -> void:
+	if not policy_running:
+		return
+	if escape_turn_timer > 0.0:
+		policy_finish("PHYSICAL_RECOVERY")
+	elif frontier_planner.recovery_replan_pending:
+		policy_finish("RECOVERY_PENDING")
+	elif grid_elapsed - float(policy_info["start_s"]) + 0.000001 >= float(policy_info["duration"]):
+		policy_finish("TIME_LIMIT")
+
+
+func policy_finish(reason: String) -> void:
+	if not policy_running:
+		return
+	var seconds: float = float(context_stats.get("time_s", 0.0))
+	var new_cells: int = int(context_stats.get("new_cells", 0))
+	var valid: bool = seconds > 0.0 and seconds + 0.000001 >= context_min_sample_seconds
+	policy_total_seconds += seconds
+	policy_total_new += new_cells
+	if valid:
+		policy_valid_count += 1
+	if policy_hold_csv != null:
+		var row: PackedStringArray = PackedStringArray([str(policy_hold_count), str(policy_info["decision_id"]), str(policy_info["episode_id"]) if seconds > 0.0 else "",
+			"%.6f" % float(policy_info["start_s"]), "%.6f" % grid_elapsed, reason, str(policy_info["stage"]), str(policy_info["near_bin"]),
+			str(policy_info["start_visited"]), str(context_visited_count()), STRATEGY_NAMES[int(policy_info["mode"])],
+			STRATEGY_NAMES[int(policy_info["proposal"])], "%.6f" % float(policy_info["duration"]), str(int(valid))])
+		for key in STRATEGY_KEYS:
+			row.append("%.6f" % float(context_stats.get(key, 0.0)) if key == "time_s" or key == "distance_m" or key == "avoidance_s" else str(int(context_stats.get(key, 0))))
+		row.append_array(PackedStringArray([strategy_ratio(float(new_cells), seconds), strategy_ratio(float(new_cells), float(context_stats.get("distance_m", 0.0))),
+			strategy_ratio(float(context_stats.get("avoidance_s", 0.0)), seconds), "%.6f" % policy_total_seconds]))
+		policy_hold_csv.store_csv_line(row)
+		policy_hold_csv.flush()
+	context_close_episode("POLICY_HOLD_" + reason)
+	policy_running = false
+	policy_info.clear()
+	policy_next_allowed_at = grid_elapsed + maxf(10.0, policy_cooldown_seconds)
+	trial_next_allowed_at = maxf(trial_next_allowed_at, policy_next_allowed_at)
+	print("[Baseline12.7] 活用終了 #%d | %s | %.3fs | 新規:%d | 有効:%s" % [policy_hold_count, reason, seconds, new_cells, str(valid)])
