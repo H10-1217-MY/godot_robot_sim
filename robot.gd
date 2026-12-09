@@ -262,6 +262,28 @@ var memory_settings: String = ""
 var memory_summary_path: String = ""
 var memory_saved: bool = false
 var memory_interrupted: bool = false
+# Baseline 12.6: bounded, count-based trials between LOCAL and FRONTIER.
+# No learned greedy selection yet. Completion and physical safety remain authoritative.
+@export var enable_active_strategy_trials: bool = true
+@export_range(5.0, 30.0, 1.0) var trial_duration_seconds: float = 30.0
+@export_range(0.0, 300.0, 5.0) var trial_warmup_seconds: float = 30.0
+@export_range(10.0, 300.0, 5.0) var trial_cooldown_seconds: float = 60.0
+@export_range(1, 10, 1) var trial_max_per_run: int = 4
+@export_range(1, 20, 1) var trial_target_valid_samples: int = 2
+const TRIAL_MEMORY_DIRECTORY: String = "user://strategy_memory_v2_active"
+const TRIAL_POLICY: String = "bounded_local_frontier_v1"
+var trials_enabled: bool = false
+var trial_running: bool = false
+var trial_csv: FileAccess = null
+var trial_attempted_keys: Dictionary = {}
+var trial_info: Dictionary = {}
+var trial_next_allowed_at: float = 0.0
+var trial_count: int = 0
+var trial_valid_count: int = 0
+var trial_total_seconds: float = 0.0
+var trial_total_new: int = 0
+var trial_end_requested: String = ""
+
 const CONTEXT_STAGES: Array[String] = ["C00_50", "C50_70", "C70_80", "C80_PLUS"]
 const CONTEXT_NEAR: Array[String] = ["N0_1", "N2", "N3_PLUS"]
 const CONTEXT_START_KEYS: Array[String] = [
@@ -589,6 +611,8 @@ func _physics_process(delta: float) -> void:
 	# 自動運転の切り替え
 	if Input.is_action_just_pressed("toggle_auto"):
 		if auto_mode and context_evaluation_active:
+			if trial_running:
+				trial_finish("AUTO_OFF")
 			context_close_episode("AUTO_OFF")
 			if memory_active and hybrid_mode != 3:
 				memory_interrupted = true
@@ -721,7 +745,7 @@ func _physics_process(delta: float) -> void:
 						print("回避完了 → 前進再開")
 			else:
 				if enable_hybrid_navigation:
-					var hybrid_controls: Vector2 = update_hybrid_navigation(delta)
+					var hybrid_controls: Vector2 = trial_navigation(delta) if trials_enabled else update_hybrid_navigation(delta)
 					move_input = hybrid_controls.x
 					turn_input = hybrid_controls.y
 				elif enable_frontier_navigation:
@@ -820,6 +844,8 @@ func _physics_process(delta: float) -> void:
 		if strategy_evaluation_active:
 			strategy_record_frame(delta, success_before, strategy_avoidance_frame, strategy_before)
 		update_grid_tracking(delta)
+		if trial_running:
+			trial_after_frame()
 		if context_evaluation_active:
 			context_after_frame()
 
@@ -1410,7 +1436,14 @@ func _ready() -> void:
 	memory_active = enable_persistent_strategy_memory and shadow_selection_active
 	if memory_active:
 		mode_label = "baseline12_5_hybrid_shape_persistent_memory" if use_shape_cast else "baseline12_5_hybrid_ray_persistent_memory"
+	trials_enabled = enable_active_strategy_trials and memory_active
+	if trials_enabled:
+		mode_label = "baseline12_6_hybrid_shape_active_trials" if use_shape_cast else "baseline12_6_hybrid_ray_active_trials"
 	var experiment_name: String = get_experiment_name()
+	if trials_enabled:
+		trial_initialize(experiment_name, mode_label, timestamp)
+		if not trials_enabled:
+			mode_label = "baseline12_5_hybrid_shape_persistent_memory" if use_shape_cast else "baseline12_5_hybrid_ray_persistent_memory"
 	if strategy_evaluation_active:
 		strategy_csv_path = "user://strategy_evaluation_%s_%s_%s.csv" % [experiment_name, mode_label, timestamp]
 		strategy_initialize()
@@ -1850,11 +1883,13 @@ func context_begin_frame(safety_frame: bool = false) -> void:
 	context_stats = {}
 	for key in STRATEGY_KEYS:
 		context_stats[key] = 0.0 if key == "time_s" or key == "distance_m" or key == "avoidance_s" else 0
-	if shadow_selection_active:
+	if shadow_selection_active and not trial_running:
 		shadow_record_decision(context_episode, safety_frame)
 
 
 func context_after_frame() -> void:
+	if trial_running:
+		return # A forced trial owns exactly one context episode.
 	if not context_episode.is_empty() and float(context_stats["time_s"]) + 0.000001 >= maxf(context_window_seconds, 5.0):
 		context_close_episode("WINDOW")
 
@@ -1968,6 +2003,10 @@ func context_write_summary() -> void:
 
 
 func _exit_tree() -> void:
+	if trial_running:
+		trial_finish("SCENE_EXIT")
+	if trial_csv != null:
+		trial_csv.close()
 	if context_evaluation_active:
 		context_close_episode("SCENE_EXIT")
 		if context_episode_csv != null:
@@ -2262,26 +2301,33 @@ func memory_initialize(experiment_name: String, mode_label: String, timestamp: S
 	memory_run_id = "%s_%d_%d" % [timestamp, OS.get_process_id(), Time.get_ticks_usec()]
 	memory_settings = memory_settings_signature()
 	memory_summary_path = "user://memory_summary_%s_%s_%s.csv" % [experiment_name, mode_label, timestamp]
-	var directory_path: String = ProjectSettings.globalize_path(MEMORY_DIRECTORY)
+	var write_directory: String = TRIAL_MEMORY_DIRECTORY if trials_enabled else MEMORY_DIRECTORY
+	var directory_path: String = ProjectSettings.globalize_path(write_directory)
 	var error: Error = DirAccess.make_dir_recursive_absolute(directory_path)
 	if error != OK and not DirAccess.dir_exists_absolute(directory_path):
 		push_warning("[Baseline12.5] 記憶フォルダを作成できません。今回の経験だけで判断します")
 		return
-	var directory: DirAccess = DirAccess.open(MEMORY_DIRECTORY)
+	memory_load_directory(MEMORY_DIRECTORY)
+	if trials_enabled:
+		memory_load_directory(TRIAL_MEMORY_DIRECTORY)
+	memory_write_summary()
+	print("[Baseline12.5] 経験読込: %d実験 | 同一環境限定:%s | 保存先:%s" % [memory_loaded_runs, str(memory_same_environment_only), directory_path])
+
+
+func memory_load_directory(directory_name: String) -> void:
+	var directory: DirAccess = DirAccess.open(directory_name)
 	if directory == null:
-		push_warning("[Baseline12.5] 記憶フォルダを開けません")
+		push_warning("[Baseline12.5] 記憶フォルダを開けません: " + directory_name)
 		return
 	var names: PackedStringArray = directory.get_files()
 	names.sort()
 	for filename in names:
 		if filename.begins_with("run_") and filename.ends_with(".json"):
-			memory_load_run(filename)
-	memory_write_summary()
-	print("[Baseline12.5] 経験読込: %d実験 | 同一環境限定:%s | 保存先:%s" % [memory_loaded_runs, str(memory_same_environment_only), directory_path])
+			memory_load_run(filename, directory_name)
 
 
-func memory_load_run(filename: String) -> void:
-	var file: FileAccess = FileAccess.open(MEMORY_DIRECTORY.path_join(filename), FileAccess.READ)
+func memory_load_run(filename: String, directory_name: String) -> void:
+	var file: FileAccess = FileAccess.open(directory_name.path_join(filename), FileAccess.READ)
 	if file == null:
 		push_warning("[Baseline12.5] 読込失敗: " + filename)
 		return
@@ -2297,6 +2343,15 @@ func memory_load_run(filename: String) -> void:
 	var data: Dictionary = parsed
 	if data.get("schema", "") != MEMORY_SCHEMA or data.get("settings", "") != memory_settings:
 		print("[Baseline12.5] 設定/形式が異なるため除外: ", filename)
+		return
+	# Active trials and old rule-driven observations are intentionally pooled
+	# only in the active experiment. Do not import active-policy runs in OFF mode.
+	if directory_name == TRIAL_MEMORY_DIRECTORY:
+		if data.get("acquisition_policy", "") != TRIAL_POLICY or data.get("trial_settings", "") != trial_settings_signature():
+			print("[Baseline12.6] 試行設定が異なるため除外: ", filename)
+			return
+	elif data.has("acquisition_policy"):
+		push_warning("[Baseline12.6] 通常記憶フォルダ内の試行記録を除外: " + filename)
 		return
 	var run_id: String = str(data.get("run_id", ""))
 	var environment_name: String = str(data.get("environment", ""))
@@ -2342,7 +2397,15 @@ func memory_save_completed_run() -> void:
 		"environment": memory_environment, "settings": memory_settings,
 		"completion_reason": completion_reason, "elapsed_s": grid_elapsed,
 		"episode_count": context_episode_count, "buckets": context_buckets}
-	var target: String = MEMORY_DIRECTORY.path_join("run_" + memory_run_id + ".json")
+	var write_directory: String = TRIAL_MEMORY_DIRECTORY if trials_enabled else MEMORY_DIRECTORY
+	if trials_enabled:
+		data["acquisition_policy"] = TRIAL_POLICY
+		data["trial_settings"] = trial_settings_signature()
+		data["trial_count"] = trial_count
+		data["trial_valid_count"] = trial_valid_count
+		data["trial_total_seconds"] = trial_total_seconds
+		data["trial_total_new_cells"] = trial_total_new
+	var target: String = write_directory.path_join("run_" + memory_run_id + ".json")
 	var temporary: String = target + ".tmp"
 	if FileAccess.file_exists(target):
 		push_warning("[Baseline12.5] 同じ実験IDが存在するため上書きしません")
@@ -2393,3 +2456,158 @@ func memory_write_summary() -> void:
 					"%.6f" % float(combined["time_s"]), "%.6f" % float(combined["distance_m"]), str(combined["new_cells"])]))
 	file.flush()
 	file.close()
+
+
+# ===== Baseline 12.6: controlled acquisition, not greedy policy selection =====
+func trial_settings_signature() -> String:
+	return JSON.stringify({"duration_s": str(trial_duration_seconds), "warmup_s": str(trial_warmup_seconds),
+		"cooldown_s": str(trial_cooldown_seconds), "max_per_run": str(trial_max_per_run),
+		"target_valid_samples": str(trial_target_valid_samples), "same_environment_only": str(memory_same_environment_only)})
+
+
+func trial_initialize(experiment_name: String, mode_label: String, timestamp: String) -> void:
+	var path_name: String = "user://active_trials_%s_%s_%s.csv" % [experiment_name, mode_label, timestamp]
+	trial_csv = FileAccess.open(path_name, FileAccess.WRITE)
+	if trial_csv == null:
+		push_warning("[Baseline12.6] 試行CSVを作成できないため試行OFF")
+		trials_enabled = false
+		return
+	var header: PackedStringArray = PackedStringArray(["trial_id", "context_episode_id", "start_s", "end_s", "end_reason",
+		"stage", "near_bin", "start_visited", "start_near_unvisited", "start_diagnostic_state",
+		"start_reachable_unvisited", "start_frontier_available", "previous_mode", "trial_mode",
+		"previous_valid_samples", "trial_valid_samples_before", "trial_prior_valid_samples", "memory_loaded_runs",
+		"planned_duration_s", "valid_sample", "end_visited"])
+	header.append_array(PackedStringArray(STRATEGY_KEYS))
+	header.append_array(PackedStringArray(["new_cells_per_s", "new_cells_per_m", "avoidance_fraction", "trial_total_s"]))
+	trial_csv.store_csv_line(header)
+	trial_csv.flush()
+	trial_next_allowed_at = maxf(0.0, trial_warmup_seconds)
+	print("[Baseline12.6] 能動試行 ON | 最大:%d回 | 時間:%.1fs | 間隔:%.1fs | 目標有効区間:%d" % [trial_max_per_run, trial_duration_seconds, trial_cooldown_seconds, trial_target_valid_samples])
+	print("能動試行CSV保存先: ", ProjectSettings.globalize_path(path_name))
+
+
+func trial_navigation(delta: float) -> Vector2:
+	# This is called ONLY inside the normal safety-cleared hybrid branch.
+	if not trial_running:
+		trial_try_start()
+	if not trial_running:
+		return update_hybrid_navigation(delta)
+	# Keep the selected high-level strategy for a bounded interval, not the
+	# physical controls. Normal avoidance and goal recovery still run outside.
+	hybrid_mode_elapsed += delta
+	hybrid_scan_timer -= delta
+	if hybrid_scan_timer <= 0.0:
+		hybrid_scan_timer = maxf(hybrid_scan_interval, 0.1)
+		hybrid_near_unvisited = count_safe_nearby_unvisited_cells()
+	if hybrid_mode == 0:
+		hybrid_local_frames += 1
+		return update_visit_guidance(delta)
+	hybrid_frontier_frames += 1
+	var controls: Vector2 = frontier_planner.tick(delta)
+	# End the forced interval if the planner no longer has a usable goal/path.
+	# Let normal recovery / REEXPLORE logic take over on the next safe frame.
+	if frontier_planner.goal_cell == FrontierPlanner.NO_GOAL or frontier_planner.path.size() < 2:
+		if not frontier_planner.recovery_replan_pending:
+			trial_end_requested = "NO_PLAN"
+	return controls
+
+
+func trial_try_start() -> void:
+	# Only at an existing context boundary; never split an ordinary sample.
+	if not context_episode.is_empty() or trial_count >= maxi(0, trial_max_per_run) or grid_elapsed + 0.000001 < trial_next_allowed_at:
+		return
+	if hybrid_mode != 0 and hybrid_mode != 1:
+		return # REEXPLORE / COMPLETE are not overridden.
+	if not is_on_floor() or avoiding or escape_turn_timer > 0.0 or exploration_turn_timer > 0.0 or frontier_planner.recovery_replan_pending:
+		return
+	var minimum_dwell: float = hybrid_min_local_seconds if hybrid_mode == 0 else hybrid_min_frontier_seconds
+	if hybrid_mode_elapsed + 0.000001 < minimum_dwell:
+		return
+	var summary: Dictionary = frontier_planner.build_exploration_diagnostics()["summary"]
+	if str(summary["state"]) != "TARGETS_AVAILABLE" or int(summary["reachable_unvisited"]) + int(summary["frontier_available"]) <= 0:
+		return
+	var near_count: int = count_safe_nearby_unvisited_cells()
+	var alternative: int = 1 - hybrid_mode
+	if alternative == 0:
+		# Do not abandon an unfinished planned goal to collect a LOCAL sample.
+		var goal: Vector2i = frontier_planner.goal_cell
+		if near_count <= 0 or (goal != FrontierPlanner.NO_GOAL and int(grid_visit_counts.get(goal, 0)) <= 0):
+			return
+	var visited: int = context_visited_count()
+	var stage: String = context_stage(visited)
+	var near_bin: String = context_near_bin(near_count)
+	var previous_key: String = "%s|%s|%s" % [stage, near_bin, STRATEGY_NAMES[hybrid_mode]]
+	var trial_key: String = "%s|%s|%s" % [stage, near_bin, STRATEGY_NAMES[alternative]]
+	if trial_attempted_keys.has(trial_key):
+		return
+	var previous: Dictionary = memory_merge_buckets(memory_prior_buckets.get(previous_key, {}), context_buckets.get(previous_key, {}))
+	var evidence: Dictionary = memory_merge_buckets(memory_prior_buckets.get(trial_key, {}), context_buckets.get(trial_key, {}))
+	var n: int = int(evidence["valid_samples"])
+	var previous_n: int = int(previous["valid_samples"])
+	# No greedy reward comparison: try a strictly under-sampled alternative.
+	if n >= maxi(1, trial_target_valid_samples) or n >= previous_n:
+		return
+	var duration: float = minf(clampf(trial_duration_seconds, 5.0, 30.0), maxf(context_window_seconds, 5.0))
+	if duration + 0.000001 < context_min_sample_seconds:
+		return
+	trial_count += 1
+	trial_attempted_keys[trial_key] = true
+	trial_running = true
+	trial_end_requested = ""
+	trial_info = {"start_s": grid_elapsed, "stage": stage, "near_bin": near_bin, "start_visited": visited,
+		"near": near_count, "diagnostic": summary["state"], "reachable": summary["reachable_unvisited"],
+		"frontier": summary["frontier_available"], "previous_mode": hybrid_mode, "mode": alternative,
+		"previous_n": previous_n, "n": n, "prior_n": int(memory_prior_buckets.get(trial_key, {}).get("valid_samples", 0)),
+		"duration": duration, "episode_id": context_episode_count + 1}
+	hybrid_near_unvisited = near_count
+	switch_hybrid_mode(alternative)
+	print("[Baseline12.6] 試行開始 #%d | %.3fs | %s %s | %s → %s | 経験:%d vs %d | 最大%.1fs" % [trial_count, grid_elapsed, stage, near_bin, STRATEGY_NAMES[int(trial_info["previous_mode"])], STRATEGY_NAMES[alternative], previous_n, n, duration])
+
+
+func trial_after_frame() -> void:
+	if not trial_running:
+		return
+	# Time is AUTO physics time, including avoidance; no unbounded trial.
+	if escape_turn_timer > 0.0:
+		trial_finish("PHYSICAL_RECOVERY")
+	elif frontier_planner.recovery_replan_pending:
+		trial_finish("RECOVERY_PENDING")
+	elif not trial_end_requested.is_empty():
+		trial_finish(trial_end_requested)
+	elif grid_elapsed - float(trial_info["start_s"]) + 0.000001 >= float(trial_info["duration"]):
+		trial_finish("TIME_LIMIT")
+
+
+func trial_finish(reason: String) -> void:
+	if not trial_running:
+		return
+	var seconds: float = float(context_stats.get("time_s", 0.0))
+	var new_cells: int = int(context_stats.get("new_cells", 0))
+	var valid: bool = seconds > 0.0 and seconds + 0.000001 >= context_min_sample_seconds
+	trial_total_seconds += seconds
+	trial_total_new += new_cells
+	if valid:
+		trial_valid_count += 1
+	if trial_csv != null:
+		var row: PackedStringArray = PackedStringArray([str(trial_count), str(trial_info["episode_id"]),
+			"%.6f" % float(trial_info["start_s"]), "%.6f" % grid_elapsed, reason,
+			str(trial_info["stage"]), str(trial_info["near_bin"]), str(trial_info["start_visited"]), str(trial_info["near"]),
+			str(trial_info["diagnostic"]), str(trial_info["reachable"]), str(trial_info["frontier"]),
+			STRATEGY_NAMES[int(trial_info["previous_mode"])], STRATEGY_NAMES[int(trial_info["mode"])],
+			str(trial_info["previous_n"]), str(trial_info["n"]), str(trial_info["prior_n"]), str(memory_loaded_runs),
+			"%.6f" % float(trial_info["duration"]), str(int(valid)), str(context_visited_count())])
+		for key in STRATEGY_KEYS:
+			row.append("%.6f" % float(context_stats.get(key, 0.0)) if key == "time_s" or key == "distance_m" or key == "avoidance_s" else str(int(context_stats.get(key, 0))))
+		row.append_array(PackedStringArray([strategy_ratio(float(new_cells), seconds),
+			strategy_ratio(float(new_cells), float(context_stats.get("distance_m", 0.0))),
+			strategy_ratio(float(context_stats.get("avoidance_s", 0.0)), seconds), "%.6f" % trial_total_seconds]))
+		trial_csv.store_csv_line(row)
+		trial_csv.flush()
+	# Do not reset the planner or interrupt avoidance here. The trial mode
+	# becomes the current normal mode; standard transitions regain authority.
+	context_close_episode("ACTIVE_TRIAL_" + reason)
+	trial_running = false
+	trial_end_requested = ""
+	trial_info.clear()
+	trial_next_allowed_at = grid_elapsed + maxf(10.0, trial_cooldown_seconds)
+	print("[Baseline12.6] 試行終了 #%d | %s | %.3fs | 新規:%d | 有効:%s | 試行累積:%.3fs" % [trial_count, reason, seconds, new_cells, str(valid), trial_total_seconds])
