@@ -310,6 +310,22 @@ var policy_valid_count: int = 0
 var policy_total_seconds: float = 0.0
 var policy_total_new: int = 0
 
+# Baseline 12.8: passive observation only. Never feeds back into policy evidence.
+@export var enable_policy_observation: bool = true
+const OBS_MEMORY_DIRECTORY: String = "user://strategy_memory_v4_observation"
+const OBS_HORIZONS: Array[int] = [30, 60, 120]
+const OBS_MAP_KEYS: Array[String] = ["state", "unknown", "reachable_unvisited", "frontier_available",
+	"frontier_without_temporary", "frontier_after_deferral", "reachable_map_cells", "reachable_map_visited",
+	"reachable_after_deferral_cells", "reachable_after_deferral_visited", "disconnected", "edge_blocked",
+	"goal_excluded", "deferred", "unsafe_clearance", "unsafe_floor", "occupied", "current_unvisited"]
+var obs_state_csv: FileAccess = null
+var obs_follow_csv: FileAccess = null
+var obs_pending: Array[Dictionary] = []
+var obs_prior_environments: Dictionary = {}
+var obs_state_rows: int = 0
+var obs_follow_rows: int = 0
+var obs_complete_rows: int = 0
+
 const CONTEXT_STAGES: Array[String] = ["C00_50", "C50_70", "C70_80", "C80_PLUS"]
 const CONTEXT_NEAR: Array[String] = ["N0_1", "N2", "N3_PLUS"]
 const CONTEXT_START_KEYS: Array[String] = [
@@ -646,6 +662,7 @@ func _physics_process(delta: float) -> void:
 			if trial_running:
 				trial_finish("AUTO_OFF")
 			context_close_episode("AUTO_OFF")
+			obs_update("AUTO_OFF")
 			if memory_active and hybrid_mode != 3:
 				memory_interrupted = true
 		auto_mode = not auto_mode
@@ -805,6 +822,7 @@ func _physics_process(delta: float) -> void:
 		velocity = Vector3.ZERO
 		if context_evaluation_active:
 			context_close_episode("COMPLETE")
+		obs_update("COMPLETE")
 		if memory_active:
 			memory_save_completed_run()
 		print_grid_report()
@@ -882,6 +900,7 @@ func _physics_process(delta: float) -> void:
 			policy_after_frame()
 		if context_evaluation_active:
 			context_after_frame()
+		obs_update()
 
 	# 直近10秒の移動効率
 	history_timer += delta
@@ -1479,9 +1498,13 @@ func _ready() -> void:
 		mode_label += "_learned" if enable_learned_strategy_selection else "_control"
 		mode_label += "_frozen" if policy_freeze_memory else "_online"
 		mode_label += "_trials" if trials_enabled else "_no_trials"
+		if enable_policy_observation:
+			mode_label = mode_label.replace("baseline12_7", "baseline12_8")
 	var experiment_name: String = get_experiment_name()
 	if policy_experiment_active:
 		policy_initialize(experiment_name, mode_label, timestamp)
+		if enable_policy_observation:
+			obs_initialize(experiment_name, mode_label, timestamp)
 	if trials_enabled:
 		trial_initialize(experiment_name, mode_label, timestamp)
 		if not trials_enabled and not policy_experiment_active:
@@ -2061,6 +2084,11 @@ func _exit_tree() -> void:
 			context_episode_csv.close()
 	if shadow_csv != null:
 		shadow_csv.close()
+	obs_update("SCENE_EXIT")
+	if obs_state_csv != null:
+		obs_state_csv.close()
+	if obs_follow_csv != null:
+		obs_follow_csv.close()
 
 
 # Baseline 12.4: evaluate the rule-selected strategy at the start of each
@@ -2435,6 +2463,10 @@ func memory_load_run(filename: String, directory_name: String) -> void:
 		memory_prior_buckets[key] = memory_merge_buckets(memory_prior_buckets.get(key, {}), stored[key])
 		if int(stored[key]["valid_samples"]) > 0:
 			memory_prior_runs_by_bucket[key] = int(memory_prior_runs_by_bucket.get(key, 0)) + 1
+			if enable_policy_observation and policy_experiment_active:
+				if not obs_prior_environments.has(key):
+					obs_prior_environments[key] = {}
+				obs_prior_environments[key][environment_name] = true
 	memory_loaded_ids[run_id] = true
 	memory_loaded_runs += 1
 	print("[Baseline12.5] 読込: %s | %s | %d区間" % [run_id, environment_name, episode_total])
@@ -2472,6 +2504,12 @@ func memory_save_completed_run() -> void:
 		data["policy_valid_count"] = policy_valid_count
 		data["policy_total_seconds"] = policy_total_seconds
 		data["policy_total_new_cells"] = policy_total_new
+		if enable_policy_observation:
+			data["observation_schema"] = "policy_observation_v1"
+			data["observation_logging_ready"] = obs_state_csv != null and obs_follow_csv != null
+			data["observation_state_rows"] = obs_state_rows
+			data["observation_followup_rows"] = obs_follow_rows
+			data["observation_full_horizon_rows"] = obs_complete_rows
 	var target: String = write_directory.path_join("run_" + memory_run_id + ".json")
 	var temporary: String = target + ".tmp"
 	if FileAccess.file_exists(target):
@@ -2687,7 +2725,7 @@ func trial_finish(reason: String) -> void:
 # ===== Baseline 12.7: pre-transition policy arbitration =====
 func policy_memory_directory() -> String:
 	if policy_experiment_active:
-		return POLICY_MEMORY_DIRECTORY
+		return OBS_MEMORY_DIRECTORY if enable_policy_observation else POLICY_MEMORY_DIRECTORY
 	return TRIAL_MEMORY_DIRECTORY if trials_enabled else MEMORY_DIRECTORY
 
 
@@ -2842,6 +2880,7 @@ func policy_allow_transition(proposed: int, supplied_summary: Dictionary = {}) -
 		str(memory_loaded_runs), str(int(policy_freeze_memory)), str(int(enable_learned_strategy_selection))]))
 	policy_decision_csv.store_csv_line(row)
 	policy_decision_csv.flush()
+	obs_record_decision(summary, incumbent_key, proposed_key, decision_current_counts, row, apply_hold)
 	print("[Baseline12.7] 判断 #%d | %.3fs | %s %s | %s → %s | 選択:%s | %s" % [policy_decision_count, grid_elapsed,
 		stage, near_bin, STRATEGY_NAMES[incumbent], STRATEGY_NAMES[proposed], STRATEGY_NAMES[incumbent if apply_hold else proposed], reason])
 	return not apply_hold
@@ -2879,9 +2918,151 @@ func policy_finish(reason: String) -> void:
 			strategy_ratio(float(context_stats.get("avoidance_s", 0.0)), seconds), "%.6f" % policy_total_seconds]))
 		policy_hold_csv.store_csv_line(row)
 		policy_hold_csv.flush()
+	obs_add_anchor("HOLD_END", int(policy_info["decision_id"]), policy_hold_count,
+		STRATEGY_NAMES[int(policy_info["mode"])], STRATEGY_NAMES[int(policy_info["proposal"])], reason)
 	context_close_episode("POLICY_HOLD_" + reason)
 	policy_running = false
 	policy_info.clear()
 	policy_next_allowed_at = grid_elapsed + maxf(10.0, policy_cooldown_seconds)
 	trial_next_allowed_at = maxf(trial_next_allowed_at, policy_next_allowed_at)
 	print("[Baseline12.7] 活用終了 #%d | %s | %.3fs | 新規:%d | 有効:%s" % [policy_hold_count, reason, seconds, new_cells, str(valid)])
+
+
+# Baseline 12.8: independent telemetry. Counts are snapshots of existing
+# cumulative metrics; overlapping horizons are observations, not rewards.
+func obs_initialize(experiment_name: String, mode_label: String, timestamp: String) -> void:
+	var state_path: String = "user://policy_state_%s_%s_%s.csv" % [experiment_name, mode_label, timestamp]
+	var follow_path: String = "user://policy_followup_%s_%s_%s.csv" % [experiment_name, mode_label, timestamp]
+	obs_state_csv = FileAccess.open(state_path, FileAccess.WRITE)
+	obs_follow_csv = FileAccess.open(follow_path, FileAccess.WRITE)
+	if obs_state_csv == null or obs_follow_csv == null:
+		push_warning("[Baseline12.8] 観測CSV作成失敗: 観測のみ無効")
+		if obs_state_csv != null:
+			obs_state_csv.close()
+			obs_state_csv = null
+		if obs_follow_csv != null:
+			obs_follow_csv.close()
+			obs_follow_csv = null
+		return
+	# First 31 columns are exactly the existing decision row.
+	var header: PackedStringArray = PackedStringArray(["decision_id", "elapsed_s", "stage", "near_bin", "visited", "near_unvisited",
+		"diagnostic_state", "reachable_unvisited", "frontier_available", "incumbent_mode", "rule_proposal", "executed_choice",
+		"incumbent_prior_n", "incumbent_current_n", "incumbent_used_n", "incumbent_mean", "incumbent_std",
+		"proposal_prior_n", "proposal_current_n", "proposal_used_n", "proposal_mean", "proposal_std",
+		"gain", "required_gain", "compared", "prefer_incumbent", "reason", "hold_id", "memory_loaded_runs", "freeze_memory", "learned_enabled"])
+	for key in OBS_MAP_KEYS:
+		header.append("map_" + key)
+	header.append_array(PackedStringArray(["blocked_edges", "excluded_goals", "deferred_edges", "active_goal", "path_size",
+		"recovery_pending", "avoiding", "recent_window_observed_s", "recent_new", "recent_revisits", "recent_goal_stalls",
+		"x", "z", "incumbent_prior_valid_runs", "incumbent_prior_environments", "incumbent_used_run_count",
+		"proposal_prior_valid_runs", "proposal_prior_environments", "proposal_used_run_count"]))
+	obs_state_csv.store_csv_line(header)
+	obs_state_csv.flush()
+	var follow_header: PackedStringArray = PackedStringArray(["anchor", "decision_id", "hold_id", "incumbent_mode", "rule_proposal", "anchor_reason",
+		"start_s", "horizon_s", "end_s", "observed_s", "full_horizon", "end_reason", "start_visited", "end_visited", "end_mode",
+		"later_decisions", "later_holds", "later_trials"])
+	follow_header.append_array(PackedStringArray(STRATEGY_KEYS))
+	follow_header.append_array(PackedStringArray(["new_cells_per_s", "new_cells_per_m", "avoidance_fraction"]))
+	for mode_name in STRATEGY_NAMES:
+		follow_header.append("seconds_" + mode_name.to_lower())
+	obs_follow_csv.store_csv_line(follow_header)
+	obs_follow_csv.flush()
+	print("[Baseline12.8] 観測CSV: ", ProjectSettings.globalize_path(state_path))
+	print("[Baseline12.8] 追跡CSV: ", ProjectSettings.globalize_path(follow_path))
+
+
+func obs_record_decision(summary: Dictionary, incumbent_key: String, proposed_key: String, decision_current_counts: Dictionary,
+		decision_row: PackedStringArray, apply_hold: bool) -> void:
+	if obs_state_csv == null or obs_follow_csv == null:
+		return
+	var row: PackedStringArray = decision_row.duplicate()
+	for key in OBS_MAP_KEYS:
+		row.append(str(summary.get(key, "")))
+	var recent_new: int = 0
+	var recent_revisits: int = 0
+	for event in grid_events:
+		if grid_elapsed - float(event["time"]) <= 30.0:
+			if bool(event["is_new"]):
+				recent_new += 1
+			else:
+				recent_revisits += 1
+	var recent_stalls: int = 0
+	for event_time in context_recent_stalls:
+		if grid_elapsed - event_time <= 30.0:
+			recent_stalls += 1
+	row.append_array(PackedStringArray([str(frontier_planner.edge_blocked_until.size()), str(frontier_planner.goal_excluded_until.size()),
+		str(frontier_planner.deferred_edges.size()), str(int(frontier_planner.goal_cell != FrontierPlanner.NO_GOAL)), str(frontier_planner.path.size()),
+		str(int(frontier_planner.recovery_replan_pending)), str(int(avoiding)), "%.6f" % minf(grid_elapsed, minf(30.0, grid_window_seconds)),
+		str(recent_new), str(recent_revisits), str(recent_stalls), "%.6f" % global_position.x, "%.6f" % global_position.z]))
+	for key in [incumbent_key, proposed_key]:
+		var prior_runs: int = int(memory_prior_runs_by_bucket.get(key, 0))
+		var environments: Dictionary = obs_prior_environments.get(key, {})
+		var used_runs: int = prior_runs + int(not policy_freeze_memory and int(decision_current_counts.get(key, 0)) > 0)
+		row.append_array(PackedStringArray([str(prior_runs), str(environments.size()), str(used_runs)]))
+	obs_state_csv.store_csv_line(row)
+	obs_state_csv.flush()
+	obs_state_rows += 1
+	obs_add_anchor("DECISION", policy_decision_count, policy_hold_count if apply_hold else 0,
+		decision_row[9], decision_row[10], decision_row[26])
+
+
+func obs_snapshot() -> Dictionary:
+	var totals: Dictionary = {}
+	var mode_seconds: Array[float] = []
+	for key in STRATEGY_KEYS:
+		totals[key] = 0.0 if key in ["time_s", "distance_m", "avoidance_s"] else 0
+	for stats in strategy_totals:
+		for key in STRATEGY_KEYS:
+			totals[key] += stats[key]
+		mode_seconds.append(float(stats["time_s"]))
+	return {"time": grid_elapsed, "visited": context_visited_count(), "totals": totals, "mode_seconds": mode_seconds,
+		"decisions": policy_decision_count, "holds": policy_hold_count, "trials": trial_count}
+
+
+func obs_add_anchor(anchor: String, decision_id: int, hold_id: int, incumbent: String, proposal: String, reason: String) -> void:
+	if obs_follow_csv == null:
+		return
+	var snapshot: Dictionary = obs_snapshot()
+	for horizon in OBS_HORIZONS:
+		obs_pending.append({"anchor": anchor, "decision_id": decision_id, "hold_id": hold_id,
+			"incumbent": incumbent, "proposal": proposal, "reason": reason, "horizon": horizon, "start": snapshot})
+
+
+func obs_update(stop_reason: String = "") -> void:
+	if obs_follow_csv == null or obs_pending.is_empty():
+		return
+	var ending: Dictionary = {}
+	var remaining: Array[Dictionary] = []
+	for item in obs_pending:
+		var start: Dictionary = item["start"]
+		var full: bool = grid_elapsed - float(start["time"]) + 0.000001 >= float(item["horizon"])
+		if not full and stop_reason.is_empty():
+			remaining.append(item)
+			continue
+		if ending.is_empty():
+			ending = obs_snapshot()
+		obs_write_followup(item, ending, full, "HORIZON" if full else stop_reason)
+	obs_pending = remaining
+
+
+func obs_write_followup(item: Dictionary, ending: Dictionary, full: bool, reason: String) -> void:
+	var start: Dictionary = item["start"]
+	var elapsed: float = float(ending["time"]) - float(start["time"])
+	var row: PackedStringArray = PackedStringArray([str(item["anchor"]), str(item["decision_id"]), str(item["hold_id"]), str(item["incumbent"]),
+		str(item["proposal"]), str(item["reason"]), "%.6f" % float(start["time"]), str(item["horizon"]), "%.6f" % float(ending["time"]),
+		"%.6f" % elapsed, str(int(full)), reason, str(start["visited"]), str(ending["visited"]), hybrid_mode_name(),
+		str(int(ending["decisions"]) - int(start["decisions"])), str(int(ending["holds"]) - int(start["holds"])), str(int(ending["trials"]) - int(start["trials"]))])
+	var differences: Dictionary = {}
+	for key in STRATEGY_KEYS:
+		differences[key] = ending["totals"][key] - start["totals"][key]
+		row.append("%.6f" % float(differences[key]) if key in ["time_s", "distance_m", "avoidance_s"] else str(int(differences[key])))
+	var new_cells: float = float(differences["new_cells"])
+	row.append_array(PackedStringArray([strategy_ratio(new_cells, elapsed), strategy_ratio(new_cells, float(differences["distance_m"])),
+		strategy_ratio(float(differences["avoidance_s"]), elapsed)]))
+	for mode_id in range(STRATEGY_NAMES.size()):
+		row.append("%.6f" % (float(ending["mode_seconds"][mode_id]) - float(start["mode_seconds"][mode_id])))
+	obs_follow_csv.store_csv_line(row)
+	obs_follow_csv.flush()
+	obs_follow_rows += 1
+	if full:
+		obs_complete_rows += 1
