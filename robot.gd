@@ -326,6 +326,22 @@ var obs_state_rows: int = 0
 var obs_follow_rows: int = 0
 var obs_complete_rows: int = 0
 
+# Baseline 12.9: decision-level memory, strictly shadow-only.
+@export var enable_decision_memory: bool = true
+@export_range(2, 20, 1) var decision_min_runs: int = 2
+@export_range(1, 10, 1) var decision_min_environments: int = 2
+@export_range(0.0, 10.0, 0.1) var decision_min_gain_cells: float = 1.0
+const DEC9_DIRECTORY: String = "user://strategy_memory_v5_decision"
+const DEC9_SCHEMA: String = "decision_outcome_v1"
+const DEC9_REASONS: Array[String] = ["INSUFFICIENT_EVIDENCE", "RULE_BEST_OR_GAIN_TOO_SMALL", "CONTROL_ONLY", "RETAIN_BY_EXPERIENCE"]
+var dec9_csv: FileAccess = null
+var dec9_states: Dictionary = {}
+var dec9_records: Array[Dictionary] = []
+var dec9_prior: Dictionary = {}
+var dec9_loaded_ids: Dictionary = {}
+var dec9_rows: int = 0
+var dec9_recommendations: int = 0
+
 const CONTEXT_STAGES: Array[String] = ["C00_50", "C50_70", "C70_80", "C80_PLUS"]
 const CONTEXT_NEAR: Array[String] = ["N0_1", "N2", "N3_PLUS"]
 const CONTEXT_START_KEYS: Array[String] = [
@@ -1500,6 +1516,8 @@ func _ready() -> void:
 		mode_label += "_trials" if trials_enabled else "_no_trials"
 		if enable_policy_observation:
 			mode_label = mode_label.replace("baseline12_7", "baseline12_8")
+			if enable_decision_memory:
+				mode_label = mode_label.replace("baseline12_8", "baseline12_9")
 	var experiment_name: String = get_experiment_name()
 	if policy_experiment_active:
 		policy_initialize(experiment_name, mode_label, timestamp)
@@ -1516,6 +1534,8 @@ func _ready() -> void:
 		context_initialize(experiment_name, mode_label, timestamp)
 	if memory_active:
 		memory_initialize(experiment_name, mode_label, timestamp)
+		if dec9_active():
+			dec9_initialize(experiment_name, mode_label, timestamp)
 	if shadow_selection_active:
 		shadow_initialize(experiment_name, mode_label, timestamp)
 	if is_success_memory_active():
@@ -2089,6 +2109,8 @@ func _exit_tree() -> void:
 		obs_state_csv.close()
 	if obs_follow_csv != null:
 		obs_follow_csv.close()
+	if dec9_csv != null:
+		dec9_csv.close()
 
 
 # Baseline 12.4: evaluate the rule-selected strategy at the start of each
@@ -2510,6 +2532,12 @@ func memory_save_completed_run() -> void:
 			data["observation_state_rows"] = obs_state_rows
 			data["observation_followup_rows"] = obs_follow_rows
 			data["observation_full_horizon_rows"] = obs_complete_rows
+			if dec9_active():
+				data["decision_schema"] = DEC9_SCHEMA
+				data["decision_observations"] = dec9_records
+				data["decision_prior_run_ids"] = dec9_loaded_ids.keys()
+				data["decision_shadow_rows"] = dec9_rows
+				data["decision_shadow_recommendations"] = dec9_recommendations
 	var target: String = write_directory.path_join("run_" + memory_run_id + ".json")
 	var temporary: String = target + ".tmp"
 	if FileAccess.file_exists(target):
@@ -2725,6 +2753,8 @@ func trial_finish(reason: String) -> void:
 # ===== Baseline 12.7: pre-transition policy arbitration =====
 func policy_memory_directory() -> String:
 	if policy_experiment_active:
+		if enable_policy_observation and enable_decision_memory:
+			return DEC9_DIRECTORY
 		return OBS_MEMORY_DIRECTORY if enable_policy_observation else POLICY_MEMORY_DIRECTORY
 	return TRIAL_MEMORY_DIRECTORY if trials_enabled else MEMORY_DIRECTORY
 
@@ -3002,6 +3032,8 @@ func obs_record_decision(summary: Dictionary, incumbent_key: String, proposed_ke
 	obs_state_csv.store_csv_line(row)
 	obs_state_csv.flush()
 	obs_state_rows += 1
+	if dec9_active():
+		dec9_record_state(decision_row, recent_new, minf(grid_elapsed, minf(30.0, grid_window_seconds)), summary)
 	obs_add_anchor("DECISION", policy_decision_count, policy_hold_count if apply_hold else 0,
 		decision_row[9], decision_row[10], decision_row[26])
 
@@ -3064,5 +3096,203 @@ func obs_write_followup(item: Dictionary, ending: Dictionary, full: bool, reason
 	obs_follow_csv.store_csv_line(row)
 	obs_follow_csv.flush()
 	obs_follow_rows += 1
+	if dec9_active():
+		dec9_record_outcome(item, differences, elapsed, full, ending)
 	if full:
 		obs_complete_rows += 1
+
+
+# ===== Baseline 12.9: observed transition outcomes, no policy feedback =====
+func dec9_active() -> bool:
+	return policy_experiment_active and enable_policy_observation and enable_decision_memory
+
+
+func dec9_progress(recent_new: int, observed: float) -> String:
+	if observed + 0.000001 < 30.0:
+		return "WARMUP"
+	if recent_new == 0:
+		return "STAGNANT"
+	return "LOW_PROGRESS" if recent_new <= 2 else "PROGRESSING"
+
+
+func dec9_key(state: Dictionary, horizon: int, action: String) -> String:
+	return "%s|%s|%s|%s>%s|%d|%s" % [state["stage"], state["near"], state["progress"], state["incumbent"], state["proposal"], horizon, action]
+
+
+func dec9_initialize(experiment_name: String, mode_label: String, timestamp: String) -> void:
+	var path: String = "user://decision_shadow_%s_%s_%s.csv" % [experiment_name, mode_label, timestamp]
+	dec9_csv = FileAccess.open(path, FileAccess.WRITE)
+	if dec9_csv == null:
+		push_warning("[Baseline12.9] decision shadow CSV open failed")
+		return
+	dec9_csv.store_csv_line(PackedStringArray(["decision_id", "elapsed_s", "stage", "near_bin", "progress", "incumbent", "proposal", "executed_action", "legacy_reason", "horizon_s", "loaded_runs", "keep_samples", "keep_runs", "keep_environments", "keep_mean_cells", "keep_run_std", "switch_samples", "switch_runs", "switch_environments", "switch_mean_cells", "switch_run_std", "keep_minus_switch", "required_gap", "shadow_action", "reason"]))
+	dec9_csv.flush()
+	var directory: DirAccess = DirAccess.open(DEC9_DIRECTORY)
+	if directory == null:
+		return
+	var names: PackedStringArray = directory.get_files()
+	names.sort()
+	for filename in names:
+		if filename.begins_with("run_") and filename.ends_with(".json"):
+			dec9_load_run(DEC9_DIRECTORY.path_join(filename), filename)
+	print("[Baseline12.9] Decision memory loaded: ", dec9_loaded_ids.size(), " runs (shadow only)")
+
+
+func dec9_load_run(path: String, filename: String) -> void:
+	var file: FileAccess = FileAccess.open(path, FileAccess.READ)
+	if file == null:
+		return
+	if file.get_length() > 4194304:
+		file.close()
+		return
+	var parsed: Variant = JSON.parse_string(file.get_as_text())
+	file.close()
+	if not parsed is Dictionary:
+		return
+	var data: Dictionary = parsed
+	if data.get("decision_schema", "") != DEC9_SCHEMA or data.get("settings", "") != memory_settings or data.get("selection_policy", "") != POLICY_NAME:
+		return
+	if data.get("completion_reason", "") not in ["LOW_PROGRESS_AND_NO_MAP_TARGETS", "LOW_PROGRESS_WITH_DEFERRED"]:
+		return
+	var run_id: String = str(data.get("run_id", ""))
+	var environment: String = str(data.get("environment", ""))
+	if run_id.is_empty() or environment.is_empty() or filename != "run_" + run_id + ".json" or dec9_loaded_ids.has(run_id) or run_id == memory_run_id:
+		return
+	if memory_same_environment_only and environment != memory_environment:
+		return
+	# Both actions must be compared under matching base settings and a frozen
+	# strategy-memory snapshot. learned_enabled is the experimental treatment.
+	var old_config: Variant = JSON.parse_string(str(data.get("policy_settings", "")))
+	var new_config: Variant = JSON.parse_string(policy_settings_signature())
+	if not old_config is Dictionary or not new_config is Dictionary or not policy_freeze_memory:
+		return
+	old_config.erase("learned_enabled")
+	new_config.erase("learned_enabled")
+	if old_config != new_config:
+		return
+	var old_ids: Variant = data.get("prior_run_ids", [])
+	var new_ids: Array = memory_loaded_ids.keys()
+	new_ids.sort()
+	if not old_ids is Array or old_ids != new_ids:
+		return
+	var records: Variant = data.get("decision_observations")
+	if not records is Array or records.size() > 10000:
+		return
+	var local_buckets: Dictionary = {}
+	var seen: Dictionary = {}
+	for item in records:
+		if not item is Dictionary:
+			return
+		var r: Dictionary = item
+		if not dec9_valid_record(r):
+			return
+		var unique: String = "%s|%s" % [str(int(r["decision_id"])), str(int(r["horizon"]))]
+		if seen.has(unique):
+			return
+		seen[unique] = true
+		var key: String = dec9_key(r, int(r["horizon"]), str(r["action"]))
+		if not local_buckets.has(key):
+			local_buckets[key] = {"sum": 0.0, "n": 0}
+		local_buckets[key]["sum"] += float(r["new_cells"])
+		local_buckets[key]["n"] += 1
+	# Equal weight per run, not per overlapping observation.
+	for key in local_buckets:
+		if not dec9_prior.has(key):
+			dec9_prior[key] = {"samples": 0, "runs": 0, "mean": 0.0, "m2": 0.0, "environments": {}}
+		var bucket: Dictionary = dec9_prior[key]
+		var n: int = int(local_buckets[key]["n"])
+		var value: float = float(local_buckets[key]["sum"]) / float(n)
+		bucket["samples"] += n
+		bucket["runs"] += 1
+		var delta: float = value - float(bucket["mean"])
+		bucket["mean"] += delta / float(bucket["runs"])
+		bucket["m2"] += delta * (value - float(bucket["mean"]))
+		bucket["environments"][environment] = true
+	dec9_loaded_ids[run_id] = true
+
+
+func dec9_valid_record(r: Dictionary) -> bool:
+	if r.get("stage", "") not in CONTEXT_STAGES or r.get("near", "") not in CONTEXT_NEAR or r.get("progress", "") not in ["STAGNANT", "LOW_PROGRESS", "PROGRESSING"]:
+		return false
+	if r.get("incumbent", "") not in STRATEGY_NAMES or r.get("proposal", "") not in STRATEGY_NAMES or r["incumbent"] == r["proposal"]:
+		return false
+	if r.get("action", "") not in ["KEEP", "SWITCH"] or r.get("reason", "") not in DEC9_REASONS:
+		return false
+	if (r["action"] == "KEEP") != (r["reason"] == "RETAIN_BY_EXPERIENCE"):
+		return false
+	for key in ["decision_id", "horizon", "new_cells", "later_decisions", "later_holds", "later_trials"]:
+		if not memory_number_valid(r.get(key), true):
+			return false
+	if int(r["decision_id"]) < 1 or int(r["horizon"]) not in OBS_HORIZONS or int(r["new_cells"]) > 400:
+		return false
+	if not memory_number_valid(r.get("observed_s")) or absf(float(r["observed_s"]) - float(r["horizon"])) > 0.05:
+		return false
+	return true
+
+
+func dec9_record_state(row: PackedStringArray, recent_new: int, observed: float, summary: Dictionary) -> void:
+	if dec9_csv == null:
+		return
+	var state: Dictionary = {"decision_id": int(row[0]), "stage": row[2], "near": row[3], "progress": dec9_progress(recent_new, observed),
+		"incumbent": row[9], "proposal": row[10], "action": "KEEP" if row[11] == row[9] else "SWITCH", "reason": row[26],
+		"recent_new": recent_new, "reachable_unvisited": int(summary.get("reachable_unvisited", 0)),
+		"blocked_edges": frontier_planner.edge_blocked_until.size(), "excluded_goals": frontier_planner.goal_excluded_until.size()}
+	dec9_states[int(row[0])] = state
+	for horizon in OBS_HORIZONS:
+		dec9_shadow(state, horizon)
+
+
+func dec9_std(bucket: Dictionary) -> float:
+	var n: int = int(bucket.get("runs", 0))
+	return sqrt(maxf(0.0, float(bucket.get("m2", 0.0)) / float(n - 1))) if n >= 2 else 0.0
+
+
+func dec9_shadow(state: Dictionary, horizon: int) -> void:
+	var keep: Dictionary = dec9_prior.get(dec9_key(state, horizon, "KEEP"), {})
+	var switch_bucket: Dictionary = dec9_prior.get(dec9_key(state, horizon, "SWITCH"), {})
+	var row: PackedStringArray = PackedStringArray([str(state["decision_id"]), "%.6f" % grid_elapsed, str(state["stage"]), str(state["near"]), str(state["progress"]), str(state["incumbent"]), str(state["proposal"]), str(state["action"]), str(state["reason"]), str(horizon), str(dec9_loaded_ids.size())])
+	for bucket in [keep, switch_bucket]:
+		var n: int = int(bucket.get("runs", 0))
+		var environments: Dictionary = bucket.get("environments", {})
+		row.append_array(PackedStringArray([str(bucket.get("samples", 0)), str(n), str(environments.size()), "%.6f" % float(bucket["mean"]) if n > 0 else "", "%.6f" % dec9_std(bucket) if n >= 2 else ""]))
+	var kn: int = int(keep.get("runs", 0))
+	var sn: int = int(switch_bucket.get("runs", 0))
+	var ke: Dictionary = keep.get("environments", {})
+	var se: Dictionary = switch_bucket.get("environments", {})
+	var gap: float = float(keep.get("mean", 0.0)) - float(switch_bucket.get("mean", 0.0))
+	var required: float = 0.0
+	var recommendation: String = "LEGACY"
+	var reason: String = "INSUFFICIENT_RUNS"
+	if state["reason"] not in DEC9_REASONS or state["progress"] == "WARMUP":
+		reason = "CONSTRAINED_OR_WARMUP"
+	elif kn >= maxi(2, decision_min_runs) and sn >= maxi(2, decision_min_runs):
+		if ke.size() < maxi(1, decision_min_environments) or se.size() < maxi(1, decision_min_environments):
+			reason = "INSUFFICIENT_ENVIRONMENTS"
+		else:
+			# Conservative descriptive screen, not a confidence interval or test.
+			required = maxf(decision_min_gain_cells, sqrt(pow(dec9_std(keep), 2.0) / float(kn) + pow(dec9_std(switch_bucket), 2.0) / float(sn)))
+			reason = "GAP_TOO_SMALL"
+			if absf(gap) > required:
+				recommendation = "KEEP" if gap > 0.0 else "SWITCH"
+				reason = "DESCRIPTIVE_PREFERENCE"
+				dec9_recommendations += 1
+	row.append_array(PackedStringArray(["%.6f" % gap if kn > 0 and sn > 0 else "", "%.6f" % required if reason in ["GAP_TOO_SMALL", "DESCRIPTIVE_PREFERENCE"] else "", recommendation, reason]))
+	dec9_csv.store_csv_line(row)
+	dec9_csv.flush()
+	dec9_rows += 1
+
+
+func dec9_record_outcome(item: Dictionary, differences: Dictionary, elapsed: float, full: bool, ending: Dictionary) -> void:
+	# HOLD_END is descriptive only: never duplicate it as a decision reward.
+	if not full or item["anchor"] != "DECISION" or not dec9_states.has(int(item["decision_id"])):
+		return
+	var state: Dictionary = dec9_states[int(item["decision_id"])].duplicate()
+	var start: Dictionary = item["start"]
+	state["horizon"] = int(item["horizon"])
+	state["observed_s"] = elapsed
+	state["new_cells"] = int(differences["new_cells"])
+	state["later_decisions"] = int(ending["decisions"]) - int(start["decisions"])
+	state["later_holds"] = int(ending["holds"]) - int(start["holds"])
+	state["later_trials"] = int(ending["trials"]) - int(start["trials"])
+	if dec9_valid_record(state):
+		dec9_records.append(state)
