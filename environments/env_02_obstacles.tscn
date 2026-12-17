@@ -75,6 +75,9 @@ transform = Transform3D(1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0.4, 0)
 script = ExtResource("1_byx2o")
 sensor_comparison_logs = false
 enable_frontier_navigation = false
+enable_active_strategy_trials = false
+enable_learned_strategy_selection = false
+enable_active_decision_learning = true
 
 [node name="MeshInstance3D" type="MeshInstance3D" parent="Robot" unique_id=147933309]
 transform = Transform3D(1.2, 0, 0, 0, 0.6, 0, 0, 0, 1.6, 0, 0, 0)

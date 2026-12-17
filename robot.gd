@@ -1,5 +1,23 @@
 extends CharacterBody3D
 
+@export_group("Avoidance watchdog 12.10")
+@export var enable_avoidance_watchdog: bool = true
+@export var watchdog_window_seconds: float = 10.0
+@export var watchdog_min_avoidance_fraction: float = 0.8
+@export var watchdog_max_displacement: float = 0.25
+@export var watchdog_max_attempts: int = 3
+@export var watchdog_turn_seconds: float = 1.6
+@export_group("")
+var wd_time: float = 0.0
+var wd_avoid: float = 0.0
+var wd_origin: Vector3 = Vector3.ZERO
+var wd_extent: float = 0.0
+var wd_attempts: int = 0
+var wd_stopped: bool = false
+var wd_events: Array = []
+var wd_path: String = ""
+var wd_used: bool = false
+
 # 移動パラメータ
 @export var move_speed: float = 4.0
 @export var turn_speed: float = 2.0
@@ -331,9 +349,17 @@ var obs_complete_rows: int = 0
 @export_range(2, 20, 1) var decision_min_runs: int = 2
 @export_range(1, 10, 1) var decision_min_environments: int = 2
 @export_range(0.0, 10.0, 0.1) var decision_min_gain_cells: float = 1.0
+@export_group("Active decision learning 12.11")
+@export var enable_active_decision_learning: bool = false
+@export_range(1, 10, 1) var decision_trial_target_runs: int = 2
+@export_range(1, 4, 1) var decision_trial_max_per_run: int = 2
+var decision_trial_count: int = 0
+var decision_trial_keys: Dictionary = {}
+var decision_trial_csv: FileAccess = null
+const DEC11_DIRECTORY: String = "user://strategy_memory_v6_active_decision"
 const DEC9_DIRECTORY: String = "user://strategy_memory_v5_decision"
 const DEC9_SCHEMA: String = "decision_outcome_v1"
-const DEC9_REASONS: Array[String] = ["INSUFFICIENT_EVIDENCE", "RULE_BEST_OR_GAIN_TOO_SMALL", "CONTROL_ONLY", "RETAIN_BY_EXPERIENCE"]
+const DEC9_REASONS: Array[String] = ["INSUFFICIENT_EVIDENCE", "RULE_BEST_OR_GAIN_TOO_SMALL", "CONTROL_ONLY", "RETAIN_BY_EXPERIENCE", "ACTIVE_DECISION_KEEP", "ACTIVE_DECISION_SWITCH"]
 var dec9_csv: FileAccess = null
 var dec9_states: Dictionary = {}
 var dec9_records: Array[Dictionary] = []
@@ -681,7 +707,12 @@ func _physics_process(delta: float) -> void:
 			obs_update("AUTO_OFF")
 			if memory_active and hybrid_mode != 3:
 				memory_interrupted = true
+		if auto_mode and wd_used and not wd_stopped:
+			wd_save("AUTO_OFF")
 		auto_mode = not auto_mode
+		wd_stopped = false
+		wd_attempts = 0
+		wd_reset_window()
 		avoiding = false
 		clear_time = 0.0
 		stuck_timer = 0.0
@@ -711,7 +742,7 @@ func _physics_process(delta: float) -> void:
 
 	# COMPLETE is latched until Space releases auto mode or the scene restarts.
 	# The simulation body is held still; no new mission time or map updates.
-	if auto_mode and hybrid_mode == 3:
+	if auto_mode and (hybrid_mode == 3 or wd_stopped):
 		velocity = Vector3.ZERO
 		return
 
@@ -839,6 +870,8 @@ func _physics_process(delta: float) -> void:
 		if context_evaluation_active:
 			context_close_episode("COMPLETE")
 		obs_update("COMPLETE")
+		if wd_used:
+			wd_save("COMPLETE_AFTER_RECOVERY")
 		if memory_active:
 			memory_save_completed_run()
 		print_grid_report()
@@ -917,6 +950,7 @@ func _physics_process(delta: float) -> void:
 		if context_evaluation_active:
 			context_after_frame()
 		obs_update()
+		wd_tick(delta, strategy_avoidance_frame or avoiding)
 
 	# 直近10秒の移動効率
 	history_timer += delta
@@ -1519,6 +1553,13 @@ func _ready() -> void:
 			if enable_decision_memory:
 				mode_label = mode_label.replace("baseline12_8", "baseline12_9")
 	var experiment_name: String = get_experiment_name()
+	if enable_avoidance_watchdog:
+		mode_label = mode_label.replace("baseline12_9", "baseline12_10")
+	mode_label = mode_label.replace("baseline12_10", "baseline12_11").replace("baseline12_9", "baseline12_11")
+	if enable_active_decision_learning:
+		mode_label += "_active_decision"
+	wd_path = "user://watchdog_%s_%s_%s.json" % [experiment_name, mode_label, timestamp]
+	wd_reset_window()
 	if policy_experiment_active:
 		policy_initialize(experiment_name, mode_label, timestamp)
 		if enable_policy_observation:
@@ -2088,6 +2129,8 @@ func context_write_summary() -> void:
 
 
 func _exit_tree() -> void:
+	if wd_used and not wd_stopped and hybrid_mode != 3:
+		wd_save("SCENE_EXIT")
 	if policy_running:
 		policy_finish("SCENE_EXIT")
 	if policy_decision_csv != null:
@@ -2111,6 +2154,8 @@ func _exit_tree() -> void:
 		obs_follow_csv.close()
 	if dec9_csv != null:
 		dec9_csv.close()
+	if decision_trial_csv != null:
+		decision_trial_csv.close()
 
 
 # Baseline 12.4: evaluate the rule-selected strategy at the start of each
@@ -2534,6 +2579,10 @@ func memory_save_completed_run() -> void:
 			data["observation_full_horizon_rows"] = obs_complete_rows
 			if dec9_active():
 				data["decision_schema"] = DEC9_SCHEMA
+				data["active_decision_enabled"] = enable_active_decision_learning
+				data["active_decision_count"] = decision_trial_count
+				data["active_decision_target_runs"] = decision_trial_target_runs
+				data["active_decision_max_per_run"] = decision_trial_max_per_run
 				data["decision_observations"] = dec9_records
 				data["decision_prior_run_ids"] = dec9_loaded_ids.keys()
 				data["decision_shadow_rows"] = dec9_rows
@@ -2754,7 +2803,7 @@ func trial_finish(reason: String) -> void:
 func policy_memory_directory() -> String:
 	if policy_experiment_active:
 		if enable_policy_observation and enable_decision_memory:
-			return DEC9_DIRECTORY
+			return DEC11_DIRECTORY
 		return OBS_MEMORY_DIRECTORY if enable_policy_observation else POLICY_MEMORY_DIRECTORY
 	return TRIAL_MEMORY_DIRECTORY if trials_enabled else MEMORY_DIRECTORY
 
@@ -2879,6 +2928,26 @@ func policy_allow_transition(proposed: int, supplied_summary: Dictionary = {}) -
 		else:
 			reason = "RETAIN_BY_EXPERIENCE"
 			apply_hold = true
+	# Acquisition is independent of legacy exploitation, but shares its safety and budget gates.
+	if enable_active_decision_learning and dec9_csv != null and decision_trial_csv != null and policy_freeze_memory and not trials_enabled and not trial_running and safe_now and incumbent_eligible and proposed_eligible and not wd_used and obs_state_csv != null and obs_follow_csv != null and grid_elapsed >= maxf(30.0, maxf(policy_next_allowed_at, trial_next_allowed_at)) and decision_trial_count < decision_trial_max_per_run and policy_hold_count < policy_max_per_run and not policy_attempted_keys.has(attempted_key) and duration >= context_min_sample_seconds:
+		var recent: int = 0
+		for event in grid_events:
+			if grid_elapsed - float(event["time"]) <= 30.0 and bool(event["is_new"]):
+				recent += 1
+		var state: Dictionary = {"stage": stage, "near": near_bin, "progress": dec9_progress(recent, minf(grid_elapsed, minf(30.0, grid_window_seconds))), "incumbent": STRATEGY_NAMES[incumbent], "proposal": STRATEGY_NAMES[proposed]}
+		var key: String = dec9_key(state, 30, "KEEP")
+		var kn: int = int(dec9_prior.get(key, {}).get("runs", 0))
+		var sn: int = int(dec9_prior.get(dec9_key(state, 30, "SWITCH"), {}).get("runs", 0))
+		if state["progress"] != "WARMUP" and not decision_trial_keys.has(key) and mini(kn, sn) < decision_trial_target_runs and kn != sn:
+			apply_hold = kn < sn
+			reason = "ACTIVE_DECISION_KEEP" if apply_hold else "ACTIVE_DECISION_SWITCH"
+			decision_trial_count += 1
+			decision_trial_keys[key] = true
+			policy_attempted_keys[attempted_key] = true
+			policy_next_allowed_at = grid_elapsed + maxf(10.0, policy_cooldown_seconds)
+			trial_next_allowed_at = maxf(trial_next_allowed_at, policy_next_allowed_at)
+			decision_trial_csv.store_csv_line(PackedStringArray([str(decision_trial_count), str(policy_decision_count + 1), "%.6f" % grid_elapsed, key, str(kn), str(sn), reason]))
+			decision_trial_csv.flush()
 	policy_decision_count += 1
 	if compared:
 		policy_comparison_count += 1
@@ -2893,7 +2962,7 @@ func policy_allow_transition(proposed: int, supplied_summary: Dictionary = {}) -
 		policy_running = true
 		policy_info = {"start_s": grid_elapsed, "duration": duration, "mode": incumbent, "proposal": proposed,
 			"stage": stage, "near_bin": near_bin, "start_visited": visited, "decision_id": policy_decision_count,
-			"episode_id": context_episode_count + 1}
+			"episode_id": context_episode_count + 1, "active_decision": reason == "ACTIVE_DECISION_KEEP"}
 	var row: PackedStringArray = PackedStringArray([str(policy_decision_count), "%.6f" % grid_elapsed, stage, near_bin, str(visited), str(near_count),
 		str(summary["state"]), str(summary["reachable_unvisited"]), str(summary["frontier_available"]),
 		STRATEGY_NAMES[incumbent], STRATEGY_NAMES[proposed], STRATEGY_NAMES[incumbent if apply_hold else proposed]])
@@ -2919,7 +2988,9 @@ func policy_allow_transition(proposed: int, supplied_summary: Dictionary = {}) -
 func policy_after_frame() -> void:
 	if not policy_running:
 		return
-	if escape_turn_timer > 0.0:
+	if policy_info.get("active_decision", false) and avoiding:
+		policy_finish("SAFETY_RELEASE")
+	elif escape_turn_timer > 0.0:
 		policy_finish("PHYSICAL_RECOVERY")
 	elif frontier_planner.recovery_replan_pending:
 		policy_finish("RECOVERY_PENDING")
@@ -3127,14 +3198,19 @@ func dec9_initialize(experiment_name: String, mode_label: String, timestamp: Str
 		return
 	dec9_csv.store_csv_line(PackedStringArray(["decision_id", "elapsed_s", "stage", "near_bin", "progress", "incumbent", "proposal", "executed_action", "legacy_reason", "horizon_s", "loaded_runs", "keep_samples", "keep_runs", "keep_environments", "keep_mean_cells", "keep_run_std", "switch_samples", "switch_runs", "switch_environments", "switch_mean_cells", "switch_run_std", "keep_minus_switch", "required_gap", "shadow_action", "reason"]))
 	dec9_csv.flush()
-	var directory: DirAccess = DirAccess.open(DEC9_DIRECTORY)
-	if directory == null:
-		return
-	var names: PackedStringArray = directory.get_files()
-	names.sort()
-	for filename in names:
-		if filename.begins_with("run_") and filename.ends_with(".json"):
-			dec9_load_run(DEC9_DIRECTORY.path_join(filename), filename)
+	for folder in [DEC9_DIRECTORY, DEC11_DIRECTORY]:
+		var directory: DirAccess = DirAccess.open(folder)
+		if directory == null:
+			continue
+		var names: PackedStringArray = directory.get_files()
+		names.sort()
+		for filename in names:
+			if filename.begins_with("run_") and filename.ends_with(".json"):
+				dec9_load_run(folder.path_join(filename), filename)
+	decision_trial_csv = FileAccess.open("user://decision_trials_%s_%s_%s.csv" % [experiment_name, mode_label, timestamp], FileAccess.WRITE)
+	if decision_trial_csv != null:
+		decision_trial_csv.store_csv_line(PackedStringArray(["trial_id", "decision_id", "elapsed_s", "context_key", "keep_runs", "switch_runs", "action_reason"]))
+		decision_trial_csv.flush()
 	print("[Baseline12.9] Decision memory loaded: ", dec9_loaded_ids.size(), " runs (shadow only)")
 
 
@@ -3218,7 +3294,7 @@ func dec9_valid_record(r: Dictionary) -> bool:
 		return false
 	if r.get("action", "") not in ["KEEP", "SWITCH"] or r.get("reason", "") not in DEC9_REASONS:
 		return false
-	if (r["action"] == "KEEP") != (r["reason"] == "RETAIN_BY_EXPERIENCE"):
+	if (r["action"] == "KEEP") != (r["reason"] in ["RETAIN_BY_EXPERIENCE", "ACTIVE_DECISION_KEEP"]):
 		return false
 	for key in ["decision_id", "horizon", "new_cells", "later_decisions", "later_holds", "later_trials"]:
 		if not memory_number_valid(r.get(key), true):
@@ -3296,3 +3372,99 @@ func dec9_record_outcome(item: Dictionary, differences: Dictionary, elapsed: flo
 	state["later_trials"] = int(ending["trials"]) - int(start["trials"])
 	if dec9_valid_record(state):
 		dec9_records.append(state)
+
+
+# Independent monitor: never overrides the existing forward safety checks.
+func wd_reset_window() -> void:
+	wd_time = 0.0
+	wd_avoid = 0.0
+	wd_extent = 0.0
+	wd_origin = global_position
+
+
+func wd_tick(delta: float, safety_frame: bool) -> void:
+	if not enable_avoidance_watchdog or not enable_hybrid_navigation or wd_stopped:
+		return
+	wd_time += delta
+	if safety_frame:
+		wd_avoid += delta
+	var offset: Vector3 = global_position - wd_origin
+	offset.y = 0.0
+	wd_extent = maxf(wd_extent, offset.length())
+	if wd_time < maxf(1.0, watchdog_window_seconds):
+		return
+	var fraction: float = wd_avoid / wd_time
+	var stalled: bool = fraction >= watchdog_min_avoidance_fraction and wd_extent <= watchdog_max_displacement
+	if not stalled:
+		# Only meaningful displacement clears the retry budget.
+		if wd_extent > maxf(0.5, watchdog_max_displacement):
+			wd_attempts = 0
+		wd_reset_window()
+		return
+	wd_used = true
+	# Do not train on a run whose behaviour was changed by this watchdog.
+	memory_interrupted = true
+	var summary: Dictionary = frontier_planner.build_exploration_diagnostics()["summary"]
+	var gate: String = completion_gate(summary)
+	var event: Dictionary = {"elapsed_s": grid_elapsed, "avoidance_fraction": fraction,
+		"max_displacement_m": wd_extent, "attempt": wd_attempts,
+		"completion_gate": gate, "position": [global_position.x, global_position.y, global_position.z],
+		"front_m": get_shape_front_distance(front_shape_sensor) if use_shape_cast else get_sensor_distance(front_sensor),
+		"left_m": get_sensor_distance(left_sensor), "right_m": get_sensor_distance(right_sensor),
+		"ground_detected": ground_sensor.is_colliding(), "previous_direction": avoid_direction}
+	if wd_attempts >= maxi(0, watchdog_max_attempts):
+		# A map gate alone is NOT the full low-progress completion proof.
+		# Stop separately; never label a watchdog abort as COMPLETE.
+		event["action"] = "SAFE_STOP"
+		wd_events.append(event)
+		wd_stopped = true
+		velocity = Vector3.ZERO
+		if policy_running:
+			policy_finish("WATCHDOG_STOP")
+		if trial_running:
+			trial_finish("WATCHDOG_STOP")
+		if context_evaluation_active:
+			context_close_episode("WATCHDOG_STOP")
+		obs_update("WATCHDOG_STOP")
+		print_grid_report()
+		wd_save("SAFE_STOP")
+		print("[Baseline12.10] SAFE_STOP | gate: ", gate)
+		return
+	wd_attempts += 1
+	if policy_running:
+		policy_finish("WATCHDOG_RECOVERY")
+	if trial_running:
+		trial_finish("WATCHDOG_RECOVERY")
+	# First try the clearer side, then alternate from the previous attempt.
+	var direction: float = 1.0 if float(event["left_m"]) >= float(event["right_m"]) else -1.0
+	if wd_attempts > 1:
+		direction = -float(wd_events.back().get("direction", direction))
+	avoiding = true
+	avoid_direction = direction
+	clear_time = 0.0
+	escape_turn_timer = maxf(0.1, watchdog_turn_seconds)
+	guidance_turning = false
+	frontier_planner.pause_navigation_for_avoidance()
+	event["action"] = "RECOVERY_TURN"
+	event["direction"] = direction
+	event["attempt"] = wd_attempts
+	wd_events.append(event)
+	wd_save("RECOVERY_IN_PROGRESS")
+	print("[Baseline12.10] RECOVERY_TURN #", wd_attempts, " | gate: ", gate)
+	wd_reset_window()
+
+
+func wd_save(status: String) -> void:
+	if wd_path.is_empty():
+		return
+	var data: Dictionary = {"schema": "avoidance_watchdog_v1", "status": status,
+		"environment": get_experiment_name(), "elapsed_s": grid_elapsed,
+		"normal_completion": hybrid_mode == 3, "learning_excluded": true,
+		"events": wd_events, "diagnostics": frontier_planner.build_exploration_diagnostics()["summary"]}
+	var file: FileAccess = FileAccess.open(wd_path, FileAccess.WRITE)
+	if file == null:
+		push_warning("[Baseline12.10] watchdog report write failed")
+		return
+	file.store_string(JSON.stringify(data, "\t"))
+	file.flush()
+	file.close()
