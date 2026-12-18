@@ -353,6 +353,14 @@ var obs_complete_rows: int = 0
 @export var enable_active_decision_learning: bool = false
 @export_range(1, 10, 1) var decision_trial_target_runs: int = 2
 @export_range(1, 4, 1) var decision_trial_max_per_run: int = 2
+@export_group("Experience quality 12.12")
+@export var enable_experience_quality: bool = true
+@export_range(1, 10, 1) var quality_max_safety_runs_per_environment: int = 2
+const DEC12_DIRECTORY: String = "user://strategy_memory_v7_quality"
+var quality_results: Dictionary = {}
+var quality_prior: Dictionary = {}
+var quality_safety: Dictionary = {}
+var quality_csv: FileAccess = null
 var decision_trial_count: int = 0
 var decision_trial_keys: Dictionary = {}
 var decision_trial_csv: FileAccess = null
@@ -1556,8 +1564,11 @@ func _ready() -> void:
 	if enable_avoidance_watchdog:
 		mode_label = mode_label.replace("baseline12_9", "baseline12_10")
 	mode_label = mode_label.replace("baseline12_10", "baseline12_11").replace("baseline12_9", "baseline12_11")
+	mode_label = mode_label.replace("baseline12_11", "baseline12_12")
 	if enable_active_decision_learning:
 		mode_label += "_active_decision"
+	if enable_experience_quality:
+		mode_label += "_quality"
 	wd_path = "user://watchdog_%s_%s_%s.json" % [experiment_name, mode_label, timestamp]
 	wd_reset_window()
 	if policy_experiment_active:
@@ -2156,6 +2167,8 @@ func _exit_tree() -> void:
 		dec9_csv.close()
 	if decision_trial_csv != null:
 		decision_trial_csv.close()
+	if quality_csv != null:
+		quality_csv.close()
 
 
 # Baseline 12.4: evaluate the rule-selected strategy at the start of each
@@ -2584,6 +2597,10 @@ func memory_save_completed_run() -> void:
 				data["active_decision_target_runs"] = decision_trial_target_runs
 				data["active_decision_max_per_run"] = decision_trial_max_per_run
 				data["decision_observations"] = dec9_records
+				data["quality_schema"] = "hold_quality_v1"
+				data["quality_enabled"] = enable_experience_quality
+				data["quality_max_safety_runs_per_environment"] = quality_max_safety_runs_per_environment
+				data["decision_quality"] = quality_results
 				data["decision_prior_run_ids"] = dec9_loaded_ids.keys()
 				data["decision_shadow_rows"] = dec9_rows
 				data["decision_shadow_recommendations"] = dec9_recommendations
@@ -2803,7 +2820,7 @@ func trial_finish(reason: String) -> void:
 func policy_memory_directory() -> String:
 	if policy_experiment_active:
 		if enable_policy_observation and enable_decision_memory:
-			return DEC11_DIRECTORY
+			return DEC12_DIRECTORY
 		return OBS_MEMORY_DIRECTORY if enable_policy_observation else POLICY_MEMORY_DIRECTORY
 	return TRIAL_MEMORY_DIRECTORY if trials_enabled else MEMORY_DIRECTORY
 
@@ -2936,9 +2953,10 @@ func policy_allow_transition(proposed: int, supplied_summary: Dictionary = {}) -
 				recent += 1
 		var state: Dictionary = {"stage": stage, "near": near_bin, "progress": dec9_progress(recent, minf(grid_elapsed, minf(30.0, grid_window_seconds))), "incumbent": STRATEGY_NAMES[incumbent], "proposal": STRATEGY_NAMES[proposed]}
 		var key: String = dec9_key(state, 30, "KEEP")
-		var kn: int = int(dec9_prior.get(key, {}).get("runs", 0))
-		var sn: int = int(dec9_prior.get(dec9_key(state, 30, "SWITCH"), {}).get("runs", 0))
-		if state["progress"] != "WARMUP" and not decision_trial_keys.has(key) and mini(kn, sn) < decision_trial_target_runs and kn != sn:
+		var kn: int = int(quality_evidence(key).get("runs", 0))
+		var sn: int = int(quality_evidence(dec9_key(state, 30, "SWITCH")).get("runs", 0))
+		var retry_blocked: bool = enable_experience_quality and kn < sn and quality_safety_runs(key, memory_environment) >= quality_max_safety_runs_per_environment
+		if state["progress"] != "WARMUP" and not decision_trial_keys.has(key) and mini(kn, sn) < decision_trial_target_runs and kn != sn and not retry_blocked:
 			apply_hold = kn < sn
 			reason = "ACTIVE_DECISION_KEEP" if apply_hold else "ACTIVE_DECISION_SWITCH"
 			decision_trial_count += 1
@@ -3004,6 +3022,16 @@ func policy_finish(reason: String) -> void:
 	var seconds: float = float(context_stats.get("time_s", 0.0))
 	var new_cells: int = int(context_stats.get("new_cells", 0))
 	var valid: bool = seconds > 0.0 and seconds + 0.000001 >= context_min_sample_seconds
+	var decision_id: int = int(policy_info["decision_id"])
+	if dec9_states.has(decision_id):
+		var quality: Dictionary = dec9_states[decision_id].duplicate()
+		quality["planned_s"] = float(policy_info["duration"])
+		quality["actual_s"] = seconds
+		quality["end_reason"] = reason
+		quality["valid_sample"] = valid
+		quality["classification"] = quality_class(quality, quality)
+		quality["time_fraction"] = clampf(seconds / maxf(0.000001, float(quality["planned_s"])), 0.0, 1.0)
+		quality_results[str(decision_id)] = quality
 	policy_total_seconds += seconds
 	policy_total_new += new_cells
 	if valid:
@@ -3198,7 +3226,11 @@ func dec9_initialize(experiment_name: String, mode_label: String, timestamp: Str
 		return
 	dec9_csv.store_csv_line(PackedStringArray(["decision_id", "elapsed_s", "stage", "near_bin", "progress", "incumbent", "proposal", "executed_action", "legacy_reason", "horizon_s", "loaded_runs", "keep_samples", "keep_runs", "keep_environments", "keep_mean_cells", "keep_run_std", "switch_samples", "switch_runs", "switch_environments", "switch_mean_cells", "switch_run_std", "keep_minus_switch", "required_gap", "shadow_action", "reason"]))
 	dec9_csv.flush()
-	for folder in [DEC9_DIRECTORY, DEC11_DIRECTORY]:
+	quality_csv = FileAccess.open("user://decision_quality_%s_%s_%s.csv" % [experiment_name, mode_label, timestamp], FileAccess.WRITE)
+	if quality_csv != null:
+		quality_csv.store_csv_line(PackedStringArray(["decision_id", "elapsed_s", "context_key", "raw_keep_runs", "complete_keep_runs", "switch_outcome_runs", "same_env_safety_runs", "retry_blocked", "quality_enabled", "executed_action", "reason"]))
+		quality_csv.flush()
+	for folder in [DEC12_DIRECTORY, DEC9_DIRECTORY, DEC11_DIRECTORY]:
 		var directory: DirAccess = DirAccess.open(folder)
 		if directory == null:
 			continue
@@ -3255,6 +3287,11 @@ func dec9_load_run(path: String, filename: String) -> void:
 	if not records is Array or records.size() > 10000:
 		return
 	var local_buckets: Dictionary = {}
+	var qualified_buckets: Dictionary = {}
+	var safety_keys: Dictionary = {}
+	var quality_data: Variant = data.get("decision_quality", {}) if data.get("quality_schema", "") == "hold_quality_v1" else {}
+	if not quality_data is Dictionary:
+		quality_data = {}
 	var seen: Dictionary = {}
 	for item in records:
 		if not item is Dictionary:
@@ -3271,11 +3308,32 @@ func dec9_load_run(path: String, filename: String) -> void:
 			local_buckets[key] = {"sum": 0.0, "n": 0}
 		local_buckets[key]["sum"] += float(r["new_cells"])
 		local_buckets[key]["n"] += 1
+		var quality: Variant = quality_data.get(str(int(r["decision_id"])), {})
+		var classification: String = quality_class(quality, r)
+		if r["action"] == "SWITCH" or classification == "COMPLETE":
+			if not qualified_buckets.has(key):
+				qualified_buckets[key] = {"sum": 0.0, "n": 0}
+			qualified_buckets[key]["sum"] += float(r["new_cells"])
+			qualified_buckets[key]["n"] += 1
+	# Safety experience is independent of whether a follow-up horizon completed.
+	for id in quality_data:
+		var item: Variant = quality_data[id]
+		if item is Dictionary and quality_context_valid(item) and quality_class(item, item) == "SAFETY_INTERRUPTED":
+			safety_keys[dec9_key(item, 30, "KEEP")] = true
+	for key in safety_keys:
+		var env_key: String = key + "|" + environment
+		quality_safety[env_key] = int(quality_safety.get(env_key, 0)) + 1
+	quality_merge(quality_prior, qualified_buckets, environment)
+	quality_merge(dec9_prior, local_buckets, environment)
+	dec9_loaded_ids[run_id] = true
+
+
+func quality_merge(target: Dictionary, local_buckets: Dictionary, environment: String) -> void:
 	# Equal weight per run, not per overlapping observation.
 	for key in local_buckets:
-		if not dec9_prior.has(key):
-			dec9_prior[key] = {"samples": 0, "runs": 0, "mean": 0.0, "m2": 0.0, "environments": {}}
-		var bucket: Dictionary = dec9_prior[key]
+		if not target.has(key):
+			target[key] = {"samples": 0, "runs": 0, "mean": 0.0, "m2": 0.0, "environments": {}}
+		var bucket: Dictionary = target[key]
 		var n: int = int(local_buckets[key]["n"])
 		var value: float = float(local_buckets[key]["sum"]) / float(n)
 		bucket["samples"] += n
@@ -3284,7 +3342,35 @@ func dec9_load_run(path: String, filename: String) -> void:
 		bucket["mean"] += delta / float(bucket["runs"])
 		bucket["m2"] += delta * (value - float(bucket["mean"]))
 		bucket["environments"][environment] = true
-	dec9_loaded_ids[run_id] = true
+
+
+func quality_context_valid(r: Dictionary) -> bool:
+	return r.get("stage", "") in CONTEXT_STAGES and r.get("near", "") in CONTEXT_NEAR and r.get("progress", "") in ["STAGNANT", "LOW_PROGRESS", "PROGRESSING"] and r.get("incumbent", "") in STRATEGY_NAMES and r.get("proposal", "") in STRATEGY_NAMES and r["incumbent"] != r["proposal"] and r.get("action", "") == "KEEP" and r.get("reason", "") in ["ACTIVE_DECISION_KEEP", "RETAIN_BY_EXPERIENCE"] and memory_number_valid(r.get("decision_id"), true)
+
+
+func quality_class(item: Variant, state: Dictionary) -> String:
+	if not item is Dictionary or item.is_empty():
+		return "UNKNOWN"
+	if not quality_context_valid(item):
+		return "INVALID"
+	for field in ["decision_id", "stage", "near", "progress", "incumbent", "proposal", "action", "reason"]:
+		if item.get(field) != state.get(field):
+			return "INVALID"
+	if not memory_number_valid(item.get("actual_s")) or not memory_number_valid(item.get("planned_s")) or float(item["planned_s"]) <= 0.0 or float(item["actual_s"]) > float(item["planned_s"]) + 0.05 or not item.get("valid_sample") is bool:
+		return "INVALID"
+	if item.get("end_reason", "") in ["SAFETY_RELEASE", "PHYSICAL_RECOVERY", "RECOVERY_PENDING", "WATCHDOG_RECOVERY", "WATCHDOG_STOP"]:
+		return "SAFETY_INTERRUPTED"
+	if item.get("end_reason", "") == "TIME_LIMIT" and item["valid_sample"] and float(item["actual_s"]) + 0.05 >= float(item["planned_s"]):
+		return "COMPLETE"
+	return "PARTIAL"
+
+
+func quality_evidence(key: String) -> Dictionary:
+	return quality_prior.get(key, {}) if enable_experience_quality else dec9_prior.get(key, {})
+
+
+func quality_safety_runs(key: String, environment: String) -> int:
+	return int(quality_safety.get(key + "|" + environment, 0))
 
 
 func dec9_valid_record(r: Dictionary) -> bool:
@@ -3324,8 +3410,16 @@ func dec9_std(bucket: Dictionary) -> float:
 
 
 func dec9_shadow(state: Dictionary, horizon: int) -> void:
-	var keep: Dictionary = dec9_prior.get(dec9_key(state, horizon, "KEEP"), {})
-	var switch_bucket: Dictionary = dec9_prior.get(dec9_key(state, horizon, "SWITCH"), {})
+	var keep: Dictionary = quality_evidence(dec9_key(state, horizon, "KEEP"))
+	var switch_bucket: Dictionary = quality_evidence(dec9_key(state, horizon, "SWITCH"))
+	if horizon == 30 and quality_csv != null:
+		var key: String = dec9_key(state, 30, "KEEP")
+		var raw: int = int(dec9_prior.get(key, {}).get("runs", 0))
+		var complete: int = int(quality_prior.get(key, {}).get("runs", 0))
+		var switched: int = int(quality_prior.get(dec9_key(state, 30, "SWITCH"), {}).get("runs", 0))
+		var safety: int = quality_safety_runs(key, memory_environment)
+		quality_csv.store_csv_line(PackedStringArray([str(state["decision_id"]), "%.6f" % grid_elapsed, key, str(raw), str(complete), str(switched), str(safety), str(int(enable_experience_quality and complete < switched and complete < decision_trial_target_runs and safety >= quality_max_safety_runs_per_environment)), str(int(enable_experience_quality)), str(state["action"]), str(state["reason"])]))
+		quality_csv.flush()
 	var row: PackedStringArray = PackedStringArray([str(state["decision_id"]), "%.6f" % grid_elapsed, str(state["stage"]), str(state["near"]), str(state["progress"]), str(state["incumbent"]), str(state["proposal"]), str(state["action"]), str(state["reason"]), str(horizon), str(dec9_loaded_ids.size())])
 	for bucket in [keep, switch_bucket]:
 		var n: int = int(bucket.get("runs", 0))
